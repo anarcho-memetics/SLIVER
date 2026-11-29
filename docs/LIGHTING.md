@@ -52,6 +52,7 @@
 - **Static geometry:** precomputed offline with a **raycast visibility mask** (0% cross-wall leakage) plus an **offline coverage validator** (`Σ p > 0` at every walkable sample, inserting nodes where coverage fails).
 - **Dynamic entities:** track an `anchor_node` and evaluate only the anchor plus its direct neighbors (inheriting graph connectivity with no cross-room leakage).
 - *Acceptance criterion:* 0% light leakage across walls and weight jump `<= 0.02` per 5 mm displacement.
+- **Top-4 truncation (`C^0` continuity):** track top-5 candidates and subtract the 5th raw weight `p_cut` from the kept 4 before normalizing (`p'_k = max(0, p_k - p_cut)`), eliminating discrete rank-swap jumps when 5+ node radii overlap.
 
 ### 5. Bidirectional Enemy Occlusion
 - Each enemy with `.ini` occlusion factor `b_e` in `[0, 1]` writes into its neighbor nodes using Rule 4 weights `w_i`:
