@@ -3,10 +3,10 @@
 //! This is game-side policy built on the generic engine pieces (`collision.rs`, `motion.rs`).
 //! Nothing in those two files knows about players, floors, jumping or steps; it can move to the game repo.
 
-use crate::collision::{Contact, move_sphere};
+use crate::collision::{Contact, move_sphere, move_sphere_bvh};
 use crate::motion::{ContactResponse, accelerate_toward, pre_move_friction_by, respond_by};
 use crate::scene::Tri;
-use sliver_math::Vec3;
+use sliver_math::{Bvh, Vec3};
 
 /// After a step-up the body glides over the edge; step snapping and airborne rules are off for this long.
 const STEP_HOLD_TIME: f32 = 0.30;
@@ -105,10 +105,34 @@ fn horizontal_len(a: Vec3, b: Vec3) -> f32 {
     (d.x * d.x + d.z * d.z).sqrt()
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn move_body(
+    tris: &[Tri],
+    bvh: Option<&Bvh>,
+    cand_buf: &mut Vec<u32>,
+    pos: Vec3,
+    radius: f32,
+    vel: Vec3,
+    dt: f32,
+    prev: &[Contact],
+    out: &mut Vec<Contact>,
+) -> Vec3 {
+    if let Some(bvh) = bvh {
+        move_sphere_bvh(tris, bvh, cand_buf, pos, radius, vel, dt, prev, out)
+    } else {
+        move_sphere(tris, pos, radius, vel, dt, prev, out)
+    }
+}
+
 /// Speculative step-up built on `move_sphere` (up, forward, down) on scratch state.
+#[allow(clippy::too_many_arguments)]
 fn try_step_up(
     cfg: &WalkConfig,
     tris: &[Tri],
+    bvh: Option<&Bvh>,
+    cand_buf: &mut Vec<u32>,
+    scratch: &mut Vec<Contact>,
     start: Vec3,
     vel_h: Vec3,
     probe_dir: Vec3,
@@ -119,17 +143,18 @@ fn try_step_up(
         return None;
     }
     let probe = cfg.radius * 1.1;
-    let mut scratch: Vec<Contact> = Vec::new();
 
     // 1) up (a low ceiling stops it by itself)
-    let up = move_sphere(
+    let up = move_body(
         tris,
+        bvh,
+        cand_buf,
         start,
         cfg.radius,
         Vec3::new(0.0, cfg.max_step_height, 0.0),
         1.0,
         &[],
-        &mut scratch,
+        scratch,
     );
     let raised = up.y - start.y;
     if raised < MIN_STEP_GAIN {
@@ -137,14 +162,16 @@ fn try_step_up(
     }
 
     // 2) forward perpendicular into the riser: must clear the obstacle rather than sliding along it
-    let fwd = move_sphere(
+    let fwd = move_body(
         tris,
+        bvh,
+        cand_buf,
         up,
         cfg.radius,
         probe_dir * probe,
         1.0,
         &[],
-        &mut scratch,
+        scratch,
     );
     let fwd_along = (fwd - up).dot(probe_dir);
     let probe_ratio = fwd_along / probe;
@@ -153,14 +180,16 @@ fn try_step_up(
     }
 
     // 3) down (a little extra so a flat surface registers as a contact)
-    let down = move_sphere(
+    let down = move_body(
         tris,
+        bvh,
+        cand_buf,
         fwd,
         cfg.radius,
         Vec3::new(0.0, -(raised + 0.02), 0.0),
         1.0,
         &[],
-        &mut scratch,
+        scratch,
     );
     let gain = down.y - start.y;
     if gain < MIN_STEP_GAIN || gain > cfg.max_step_height + 1e-3 {
@@ -172,7 +201,17 @@ fn try_step_up(
 
     // Apply: this tick's normal horizontal advance, at the new height; it must be free of penetration.
     let cand = Vec3::new(start.x + vel_h.x * dt, down.y, start.z + vel_h.z * dt);
-    let fixed = move_sphere(tris, cand, cfg.radius, Vec3::ZERO, 1.0, &[], &mut scratch);
+    let fixed = move_body(
+        tris,
+        bvh,
+        cand_buf,
+        cand,
+        cfg.radius,
+        Vec3::ZERO,
+        1.0,
+        &[],
+        scratch,
+    );
     if (fixed - cand).len() > 0.02 {
         return None;
     }
@@ -180,27 +219,35 @@ fn try_step_up(
 }
 
 /// Pure vertical snap down onto a walkable surface.
-fn vertical_snap(cfg: &WalkConfig, tris: &[Tri], pos: Vec3) -> Option<(Vec3, f32, Vec<Contact>)> {
-    let mut c: Vec<Contact> = Vec::new();
-    let p = move_sphere(
+fn vertical_snap(
+    cfg: &WalkConfig,
+    tris: &[Tri],
+    bvh: Option<&Bvh>,
+    cand_buf: &mut Vec<u32>,
+    scratch: &mut Vec<Contact>,
+    pos: Vec3,
+) -> Option<(Vec3, f32)> {
+    let p = move_body(
         tris,
+        bvh,
+        cand_buf,
         pos,
         cfg.radius,
         Vec3::new(0.0, -cfg.max_step_height, 0.0),
         1.0,
         &[],
-        &mut c,
+        scratch,
     );
     let drop = pos.y - p.y;
     if horizontal_len(pos, p) < 0.01
         && drop > MIN_STEP_GAIN
-        && c.iter().any(|k| k.normal.y > cfg.walkable_normal_y)
+        && scratch.iter().any(|k| k.normal.y > cfg.walkable_normal_y)
     {
-        for k in c.iter_mut() {
+        for k in scratch.iter_mut() {
             k.fresh = false;
             k.impact_speed = 0.0;
         }
-        Some((p, drop, c))
+        Some((p, drop))
     } else {
         None
     }
@@ -227,6 +274,8 @@ pub struct Walker {
     pub last_landing_speed: f32,
     jump_windup_rem: f32,
     prev_contacts: Vec<Contact>,
+    cand_tris: Vec<u32>,
+    scratch_contacts: Vec<Contact>,
     /// True when this tick had a real walkable contact (or static edge grip).
     supported: bool,
     step_hold: u32,
@@ -248,6 +297,8 @@ impl Walker {
             last_landing_speed: 0.0,
             jump_windup_rem: 0.0,
             prev_contacts: Vec::new(),
+            cand_tris: Vec::with_capacity(128),
+            scratch_contacts: Vec::with_capacity(128),
             supported: false,
             step_hold: 0,
             ledge_grace: 0,
@@ -258,6 +309,15 @@ impl Walker {
     /// `wish` is the desired horizontal direction (length 0..=1, y ignored).
     /// `jump` must be true only on the tick where the jump is requested (press edge, not held).
     pub fn tick(&mut self, tris: &[Tri], dt: f32, wish: Vec3, jump: bool) {
+        self.tick_inner(tris, None, dt, wish, jump);
+    }
+
+    /// One fixed physics tick accelerated by a collision BVH (zero heap allocations).
+    pub fn tick_bvh(&mut self, tris: &[Tri], bvh: &Bvh, dt: f32, wish: Vec3, jump: bool) {
+        self.tick_inner(tris, Some(bvh), dt, wish, jump);
+    }
+
+    fn tick_inner(&mut self, tris: &[Tri], bvh: Option<&Bvh>, dt: f32, wish: Vec3, jump: bool) {
         let cfg = self.cfg;
         let step_wall = ContactResponse {
             restitution: 0.0,
@@ -343,8 +403,10 @@ impl Walker {
         self.vel.y -= cfg.gravity * dt;
 
         let vel_move = self.vel;
-        let moved = move_sphere(
+        let moved = move_body(
             tris,
+            bvh,
+            &mut self.cand_tris,
             start,
             cfg.radius,
             vel_move,
@@ -404,9 +466,18 @@ impl Walker {
                     continue;
                 }
                 let blocked_along = (moved - start).dot(probe_dir).max(0.0);
-                if let Some(res) =
-                    try_step_up(&cfg, tris, start, vel_h, probe_dir, dt, blocked_along)
-                {
+                if let Some(res) = try_step_up(
+                    &cfg,
+                    tris,
+                    bvh,
+                    &mut self.cand_tris,
+                    &mut self.scratch_contacts,
+                    start,
+                    vel_h,
+                    probe_dir,
+                    dt,
+                    blocked_along,
+                ) {
                     stepped = Some(res);
                     break;
                 }
@@ -462,10 +533,17 @@ impl Walker {
             self.ledge_grace = (LEDGE_GRACE_TIME / dt).ceil() as u32;
         }
         if self.ledge_grace > 0 {
-            if let Some((pos, drop, contacts)) = vertical_snap(&cfg, tris, self.pos) {
+            if let Some((pos, drop)) = vertical_snap(
+                &cfg,
+                tris,
+                bvh,
+                &mut self.cand_tris,
+                &mut self.scratch_contacts,
+                self.pos,
+            ) {
                 self.pos = pos;
                 self.vel.y = 0.0;
-                self.contacts = contacts;
+                std::mem::swap(&mut self.contacts, &mut self.scratch_contacts);
                 self.supported = true;
                 self.grounded = true;
                 self.ledge_grace = 0;
@@ -938,5 +1016,28 @@ mod tests {
             "height {}",
             w.pos.y
         );
+    }
+
+    #[test]
+    fn walker_tick_bvh_matches_linear_scan() {
+        let tris = build_demo_room();
+        let bvh = crate::raycast::build_scene_bvh(&tris);
+        let cfg = WalkConfig::default();
+        let start = Vec3::new(0.0, cfg.radius + 0.5, 4.0);
+        let mut w_lin = Walker::new(cfg, start);
+        let mut w_bvh = Walker::new(cfg, start);
+        let wish = Vec3::new(0.4, 0.0, -0.9).normalize();
+
+        for tick in 0..240 {
+            let jump = tick == 60;
+            w_lin.tick(&tris, DT, wish, jump);
+            w_bvh.tick_bvh(&tris, &bvh, DT, wish, jump);
+            assert_eq!(w_lin.pos, w_bvh.pos, "pos mismatch at tick {tick}");
+            assert_eq!(w_lin.vel, w_bvh.vel, "vel mismatch at tick {tick}");
+            assert_eq!(
+                w_lin.grounded, w_bvh.grounded,
+                "grounded mismatch at tick {tick}"
+            );
+        }
     }
 }

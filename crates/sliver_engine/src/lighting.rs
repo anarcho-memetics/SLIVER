@@ -28,9 +28,16 @@ pub struct SceneLighting {
     static_u8: Vec<[[u8; 3]; 3]>,
     /// Per-vertex temporal visibility cache (`VIS_UNSEEN` when outside the beam) to avoid corner pops.
     vis_cache: Vec<f32>,
+    /// Reusable scratch buffer for BVH sphere query candidates.
+    cand_tris: Vec<u32>,
+    /// Triangle indices modified on the previous frame that may need static restoration.
+    dirty_tris: Vec<u32>,
+    /// Per-triangle state bits: bit 0 = dirty on previous frame, bit 1 = candidate in current frame.
+    dirty_flags: Vec<u8>,
     pub flashlight_profile: LightProfile,
     pub bfs_config: BfsConfig,
     pub player_anchor: u16,
+    anchor_valid: bool,
     pub flashlight_on: bool,
     pub last_visited_nodes: usize,
     static_synced: bool,
@@ -113,6 +120,7 @@ impl SceneLighting {
         }
 
         let vis_cache = vec![VIS_UNSEEN; render_tris.len() * 3];
+        let dirty_flags = vec![0u8; render_tris.len()];
         let state = Self {
             graph,
             dyn_layer,
@@ -120,9 +128,13 @@ impl SceneLighting {
             baked_tris,
             static_u8,
             vis_cache,
+            cand_tris: Vec::with_capacity(2048),
+            dirty_tris: Vec::with_capacity(2048),
+            dirty_flags,
             flashlight_profile: default_flashlight_profile(),
             bfs_config: BfsConfig::default(),
             player_anchor: 0,
+            anchor_valid: false,
             flashlight_on: true,
             last_visited_nodes: 0,
             static_synced: true,
@@ -132,7 +144,13 @@ impl SceneLighting {
 
     /// Runs once per frame BEFORE `BandPool` / SBS dispatch (zero heap allocations).
     /// Returns the number of graph nodes visited by the BFS pass.
-    pub fn update_frame(&mut self, render_tris: &mut [Tri], cam_pos: Vec3, cam_fwd: Vec3) -> usize {
+    pub fn update_frame(
+        &mut self,
+        render_tris: &mut [Tri],
+        world_bvh: &sliver_math::Bvh,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+    ) -> usize {
         if self.graph.num_nodes() == 0 || render_tris.len() != self.baked_tris.len() {
             self.last_visited_nodes = 0;
             return 0;
@@ -143,16 +161,27 @@ impl SceneLighting {
         if !self.flashlight_on {
             self.last_visited_nodes = 0;
             if !self.static_synced {
-                for (tri, &s_rgb) in render_tris.iter_mut().zip(&self.static_u8) {
-                    tri.vlight = s_rgb;
+                for &idx in &self.dirty_tris {
+                    let i = idx as usize;
+                    render_tris[i].vlight = self.static_u8[i];
+                    let v_base = i * 3;
+                    for v in &mut self.vis_cache[v_base..v_base + 3] {
+                        *v = VIS_UNSEEN;
+                    }
+                    self.dirty_flags[i] = 0;
                 }
-                self.vis_cache.fill(VIS_UNSEEN);
+                self.dirty_tris.clear();
                 self.static_synced = true;
             }
             return 0;
         }
-
-        self.player_anchor = find_visible_anchor(&self.graph, &self.bvh, cam_pos);
+        let anchor_hint = if self.anchor_valid {
+            Some(self.player_anchor)
+        } else {
+            None
+        };
+        self.player_anchor = find_visible_anchor(&self.graph, &self.bvh, cam_pos, anchor_hint);
+        self.anchor_valid = true;
         let prof = self.flashlight_profile.clone();
         // Flat-falloff BFS carrier: steady room reachability mask without node-hop intensity steps.
         let bfs_range = prof.range + 2.0;
@@ -182,17 +211,40 @@ impl SceneLighting {
         let inv_range_span = 1.0 / (1.0 - prof.f_range).max(1e-4);
         let cam_orig = [cam_pos.x, cam_pos.y, cam_pos.z];
         let max_tri_r2 = (prof.range + 3.0) * (prof.range + 3.0);
+        // Covers both the spotlight cutoff (`range + 3m`) and the BFS bounce carrier (`range + 2m`).
+        let query_radius = prof.range + 6.0;
 
-        // Evaluate graph bounce + continuous spotlight (with BVH fallback in tight/intricate areas).
-        for (tri_idx, ((tri, baked), &s_rgb)) in render_tris
-            .iter_mut()
-            .zip(&self.baked_tris)
-            .zip(&self.static_u8)
-            .enumerate()
-        {
+        world_bvh.query_sphere(cam_pos, query_radius, &mut self.cand_tris);
+        for &idx in &self.cand_tris {
+            self.dirty_flags[idx as usize] |= 2;
+        }
+
+        // Restore triangles that were lit last frame and have now left the query sphere.
+        for &idx in &self.dirty_tris {
+            let i = idx as usize;
+            if (self.dirty_flags[i] & 2) == 0 {
+                render_tris[i].vlight = self.static_u8[i];
+                let v_base = i * 3;
+                for v in &mut self.vis_cache[v_base..v_base + 3] {
+                    *v = VIS_UNSEEN;
+                }
+                self.dirty_flags[i] = 0;
+            }
+        }
+        self.dirty_tris.clear();
+
+        // Evaluate graph bounce + continuous spotlight only on triangles within the query sphere.
+        for &idx_u32 in &self.cand_tris {
+            let tri_idx = idx_u32 as usize;
+            let was_dirty = (self.dirty_flags[tri_idx] & 1) != 0;
+            self.dirty_flags[tri_idx] = 0;
+
+            let tri = &mut render_tris[tri_idx];
             if tri.tex_id == SKY_TEX {
                 continue;
             }
+            let baked = &self.baked_tris[tri_idx];
+            let s_rgb = self.static_u8[tri_idx];
             let active = [
                 has_active_dynamic_light(&baked[0], &self.dyn_layer),
                 has_active_dynamic_light(&baked[1], &self.dyn_layer),
@@ -220,10 +272,12 @@ impl SceneLighting {
                 }
             }
             if !any_active && !can_spot {
-                tri.vlight = s_rgb;
-                for v in &mut self.vis_cache[v_base..v_base + 3] {
-                    if *v >= 0.0 {
-                        *v = VIS_UNSEEN;
+                if was_dirty {
+                    tri.vlight = s_rgb;
+                    for v in &mut self.vis_cache[v_base..v_base + 3] {
+                        if *v >= 0.0 {
+                            *v = VIS_UNSEEN;
+                        }
                     }
                 }
                 continue;
@@ -242,6 +296,7 @@ impl SceneLighting {
                 continue;
             }
 
+            let mut any_in_beam = false;
             let verts_pos = [tri.p0, tri.p1, tri.p2];
             for k in 0..3 {
                 let bv = &baked[k];
@@ -285,6 +340,7 @@ impl SceneLighting {
                                 let raw_spot = prof.intensity * atten * cone * facing * front_fade;
                                 if raw_spot > 0.015 {
                                     in_beam = true;
+                                    any_in_beam = true;
                                     let mut target_vis = 0.0f32;
                                     if active[k] {
                                         let mut dyn_max = 0.0f32;
@@ -355,6 +411,11 @@ impl SceneLighting {
                 } else {
                     tri.vlight[k] = s_rgb[k];
                 }
+            }
+
+            if any_active || any_in_beam {
+                self.dirty_flags[tri_idx] = 1;
+                self.dirty_tris.push(idx_u32);
             }
         }
 
@@ -673,13 +734,71 @@ fn find_nearest_node(graph: &LightGraph, p: Vec3) -> u16 {
     best
 }
 
+#[inline]
+fn has_node_los(graph: &LightGraph, bvh: &Bvh, node: u16, pos: Vec3, d2: f32) -> bool {
+    if d2 < 0.0064 {
+        return true;
+    }
+    let idx = usize::from(node);
+    let dist = d2.sqrt();
+    let inv = 1.0 / dist;
+    let orig = [pos.x, pos.y, pos.z];
+    let dir = [
+        (graph.pos_x[idx] - pos.x) * inv,
+        (graph.pos_y[idx] - pos.y) * inv,
+        (graph.pos_z[idx] - pos.z) * inv,
+    ];
+    !bvh.any_hit(orig, dir, 0.02, dist - 0.05)
+}
+
 /// O(degree) incremental anchor tracking with full-scan fallback on teleport/spawn.
-fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3) -> u16 {
+fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u16>) -> u16 {
     let n = graph.num_nodes();
     if n == 0 {
         return 0;
     }
-    let orig = [pos.x, pos.y, pos.z];
+
+    if let Some(start) = hint
+        && usize::from(start) < n
+    {
+        let mut cur = start;
+        let cur_d2 = node_dist_sq(graph, cur, pos);
+        let mut best_vis = if has_node_los(graph, bvh, cur, pos, cur_d2) {
+            Some((cur, cur_d2))
+        } else {
+            None
+        };
+
+        // Greedy hill-climb over CSR neighbors toward the closest visible node.
+        for _ in 0..8 {
+            let mut improved = None;
+            let range = graph.edge_range(cur);
+            for &nb in &graph.edge_dst[range] {
+                let d2 = node_dist_sq(graph, nb, pos);
+                if best_vis.is_some_and(|(_, bd2)| d2 >= bd2) {
+                    continue;
+                }
+                if has_node_los(graph, bvh, nb, pos, d2) {
+                    best_vis = Some((nb, d2));
+                    improved = Some(nb);
+                }
+            }
+            if let Some(next) = improved {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+
+        if let Some((node, d2)) = best_vis {
+            let accept_r = graph.radius[usize::from(node)].max(3.5);
+            if d2 <= accept_r * accept_r {
+                return node;
+            }
+        }
+    }
+
+    // Full-scan fallback (first frame, teleport, or occluded local neighborhood).
     let mut best_vis = None;
     let mut best_vis_d2 = f32::INFINITY;
     let mut best_any = 0u16;
@@ -695,19 +814,7 @@ fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3) -> u16 {
         if d2 >= best_vis_d2 {
             continue;
         }
-        if d2 < 0.0064 {
-            best_vis = Some(idx);
-            best_vis_d2 = d2;
-            continue;
-        }
-        let dist = d2.sqrt();
-        let inv = 1.0 / dist;
-        let dir = [
-            (graph.pos_x[i] - pos.x) * inv,
-            (graph.pos_y[i] - pos.y) * inv,
-            (graph.pos_z[i] - pos.z) * inv,
-        ];
-        if !bvh.any_hit(orig, dir, 0.02, dist - 0.05) {
+        if has_node_los(graph, bvh, idx, pos, d2) {
             best_vis = Some(idx);
             best_vis_d2 = d2;
         }
@@ -726,6 +833,7 @@ mod tests {
         let (lights, seeds) = demo_room_lights();
         let (mut render_tris, mut state) =
             SceneLighting::bake(&raw, &[], &lights, &seeds, 0.05, 2.0, false);
+        let world_bvh = crate::raycast::build_scene_bvh(&render_tris);
 
         assert!(render_tris.len() > raw.len(), "walls should be subdivided");
         assert!(state.graph.num_nodes() >= 6);
@@ -734,6 +842,7 @@ mod tests {
         state.flashlight_on = false;
         state.update_frame(
             &mut render_tris,
+            &world_bvh,
             Vec3::new(0.0, 1.5, 3.0),
             Vec3::new(0.0, 0.0, -1.0),
         );
@@ -746,6 +855,7 @@ mod tests {
         state.flashlight_on = true;
         let visited = state.update_frame(
             &mut render_tris,
+            &world_bvh,
             Vec3::new(0.0, 1.5, 3.0),
             Vec3::new(0.0, 0.0, -1.0),
         );
@@ -760,5 +870,50 @@ mod tests {
             sum_on > sum_off,
             "flashlight should brighten vertices: on={sum_on} vs off={sum_off}"
         );
+
+        // Moving far away must cleanly restore all previously lit triangles to static values.
+        state.update_frame(
+            &mut render_tris,
+            &world_bvh,
+            Vec3::new(0.0, 1.5, 200.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        let sum_away: u64 = render_tris
+            .iter()
+            .flat_map(|t| t.vlight.iter())
+            .map(|rgb| rgb[0] as u64 + rgb[1] as u64 + rgb[2] as u64)
+            .sum();
+        assert_eq!(
+            sum_away, sum_off,
+            "moving outside query radius must restore exact static lighting"
+        );
+        assert!(
+            state.dirty_tris.is_empty(),
+            "dirty triangle list should be empty once outside the room"
+        );
+    }
+
+    #[test]
+    fn incremental_anchor_tracking_matches_full_scan() {
+        let raw = build_demo_room();
+        let (lights, seeds) = demo_room_lights();
+        let (_, state) = SceneLighting::bake(&raw, &[], &lights, &seeds, 0.05, 2.0, false);
+
+        let path = [
+            Vec3::new(0.0, 1.5, 4.0),
+            Vec3::new(0.5, 1.5, 2.0),
+            Vec3::new(0.0, 1.5, -1.0),
+            Vec3::new(-3.0, 1.5, -3.5),
+            Vec3::new(3.5, 1.5, -3.5),
+            Vec3::new(0.0, 2.0, -8.0),
+        ];
+
+        let mut hint = None;
+        for pos in path {
+            let exact = find_visible_anchor(&state.graph, &state.bvh, pos, None);
+            let tracked = find_visible_anchor(&state.graph, &state.bvh, pos, hint);
+            assert_eq!(tracked, exact, "anchor mismatch at {pos:?}");
+            hint = Some(tracked);
+        }
     }
 }

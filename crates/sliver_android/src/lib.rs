@@ -24,6 +24,7 @@ struct TouchControls {
     toggle_sbs: bool,
     toggle_warp: bool,
     toggle_perf: bool,
+    toggle_flashlight: bool,
 }
 
 impl TouchControls {
@@ -49,6 +50,8 @@ impl TouchControls {
                         self.toggle_sbs = true;
                     } else if x > self.screen_w * 0.56 {
                         self.toggle_warp = true;
+                    } else {
+                        self.toggle_flashlight = true;
                     }
                 } else if x < self.screen_w * 0.5 {
                     if self.left_stick.is_none() {
@@ -131,12 +134,21 @@ impl TouchControls {
     }
 }
 
+fn selected_map_name(app: &AndroidApp) -> String {
+    app.external_data_path()
+        .and_then(|dir| std::fs::read_to_string(dir.join("map.txt")).ok())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "E1M1".to_string())
+}
+
 fn load_world_from_assets(app: &AndroidApp) -> World {
+    let map_name = selected_map_name(app);
     let am = app.asset_manager();
     if let Some(mut asset) = am.open(c"DOOM.WAD")
         && let Ok(bytes) = asset.buffer()
     {
-        match World::from_wad_bytes(bytes, Some("E1M1")) {
+        match World::from_wad_bytes(bytes, Some(map_name.as_str())) {
             Ok(w) => {
                 println!(
                     "Loaded DOOM.WAD ({}): {} tris, {} textures",
@@ -146,7 +158,7 @@ fn load_world_from_assets(app: &AndroidApp) -> World {
                 );
                 return w;
             }
-            Err(e) => eprintln!("Failed to parse DOOM.WAD: {e}"),
+            Err(e) => eprintln!("Failed to parse DOOM.WAD ({map_name}): {e}"),
         }
     }
     println!("DOOM.WAD asset not found; falling back to demo_room");
@@ -275,6 +287,11 @@ fn android_main(app: AndroidApp) {
             touch.toggle_perf = false;
             let on = engine.toggle_perf();
             println!("Perf HUD: {}", if on { "ON" } else { "OFF" });
+        }
+        if touch.toggle_flashlight {
+            touch.toggle_flashlight = false;
+            let on = engine.toggle_flashlight();
+            println!("Flashlight: {}", if on { "ON" } else { "OFF" });
         }
 
         if !resumed {

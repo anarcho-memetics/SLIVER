@@ -1,6 +1,6 @@
 use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
 use sliver_baker::gouraud::{LightStepper16, RgbLightFp16, modulate_xrgb8888};
-use sliver_math::Vec3;
+use sliver_math::{Bvh, Frustum, Vec3};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -11,6 +11,9 @@ const INV_SPAN_SIZE: f32 = 1.0 / SPAN_SIZE as f32;
 const MT_TRI_THRESHOLD: usize = 16;
 /// Cap total threads (main + persistent workers) to keep band sizes L2-friendly.
 const MAX_THREADS: usize = 8;
+/// Hi-Z tile size (8x8 pixels) for per-band conservative occlusion rejection.
+const HIZ_SHIFT: usize = 3;
+const HIZ_TILE: usize = 1 << HIZ_SHIFT;
 
 pub struct Camera {
     pub pos: Vec3,
@@ -141,6 +144,8 @@ struct ProjectedTri {
     db_dy: f32,
     /// Descending sort key (`iz0 + iz1 + iz2`) for front-to-back overdraw rejection.
     sort_iz: f32,
+    /// Conservative upper bound on interpolated `1/z` for Hi-Z rejection.
+    max_iz: f32,
     solid_packed: u32,
     shade256: u32,
     tex_id: u16,
@@ -148,9 +153,116 @@ struct ProjectedTri {
     use_gouraud: bool,
 }
 
+/// Lazy 8x8 hierarchical-Z grid local to one horizontal band.
+/// Stores the minimum `inv_z` (`1/z`, farthest pixel) per tile so any triangle with
+/// `max_iz <= min_iz` across all covered tiles is provably occluded.
+struct BandHiZ {
+    tiles_x: usize,
+    min_iz: Vec<f32>,
+    dirty: Vec<u8>,
+}
+
+impl BandHiZ {
+    fn new(width: usize, band_rows: usize) -> Self {
+        let tiles_x = width.div_ceil(HIZ_TILE);
+        let tiles_y = band_rows.div_ceil(HIZ_TILE);
+        let len = tiles_x * tiles_y;
+        Self {
+            tiles_x,
+            min_iz: vec![0.0; len],
+            dirty: vec![0; len],
+        }
+    }
+
+    #[inline]
+    fn reset_clear(&mut self) {
+        self.min_iz.fill(0.0);
+        self.dirty.fill(0);
+    }
+
+    #[inline]
+    fn mark_all_dirty(&mut self) {
+        self.dirty.fill(1);
+    }
+
+    #[inline]
+    fn mark_row_dirty(&mut self, local_y: usize, x_start: usize, x_end: usize) {
+        let ty = local_y >> HIZ_SHIFT;
+        let row_off = ty * self.tiles_x;
+        let tx0 = x_start >> HIZ_SHIFT;
+        let tx1 = x_end >> HIZ_SHIFT;
+        self.dirty[row_off + tx0..=row_off + tx1].fill(1);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn is_occluded(
+        &mut self,
+        inv_z: &[f32],
+        width: usize,
+        band_rows: usize,
+        x0: usize,
+        x1: usize,
+        ly0: usize,
+        ly1: usize,
+        tri_max_iz: f32,
+    ) -> bool {
+        let tx0 = x0 >> HIZ_SHIFT;
+        let tx1 = x1 >> HIZ_SHIFT;
+        let ty0 = ly0 >> HIZ_SHIFT;
+        let ty1 = ly1 >> HIZ_SHIFT;
+
+        for ty in ty0..=ty1 {
+            let row_off = ty * self.tiles_x;
+            for tx in tx0..=tx1 {
+                let tidx = row_off + tx;
+                if self.dirty[tidx] != 0 {
+                    self.recompute_tile(inv_z, width, band_rows, tx, ty, tidx);
+                }
+                if tri_max_iz > self.min_iz[tidx] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn recompute_tile(
+        &mut self,
+        inv_z: &[f32],
+        width: usize,
+        band_rows: usize,
+        tx: usize,
+        ty: usize,
+        tidx: usize,
+    ) {
+        let px0 = tx << HIZ_SHIFT;
+        let px1 = (px0 + HIZ_TILE).min(width);
+        let py0 = ty << HIZ_SHIFT;
+        let py1 = (py0 + HIZ_TILE).min(band_rows);
+
+        let mut min_v = f32::INFINITY;
+        for ly in py0..py1 {
+            let row = &inv_z[ly * width + px0..ly * width + px1];
+            for &z in row {
+                if z < min_v {
+                    min_v = z;
+                }
+            }
+            if min_v <= 0.0 {
+                min_v = 0.0;
+                break;
+            }
+        }
+        self.min_iz[tidx] = if min_v.is_finite() { min_v } else { 0.0 };
+        self.dirty[tidx] = 0;
+    }
+}
+
 struct Band<'a> {
     color: &'a mut [u32],
     inv_z: &'a mut [f32],
+    hiz: &'a mut BandHiZ,
     width: usize,
     y0: usize,
 }
@@ -158,6 +270,7 @@ struct Band<'a> {
 struct WorkerBuf {
     color: Vec<u32>,
     inv_z: Vec<f32>,
+    hiz: BandHiZ,
     px_start: usize,
     px_end: usize,
 }
@@ -195,6 +308,7 @@ struct BandPool {
     num_threads: usize,
     width: usize,
     band0_px: usize,
+    band0_hiz: BandHiZ,
     generation: u64,
     shared: Arc<PoolShared>,
     worker_bufs: Vec<Arc<Mutex<WorkerBuf>>>,
@@ -230,6 +344,7 @@ impl BandPool {
             let buf = Arc::new(Mutex::new(WorkerBuf {
                 color: vec![0; px_len],
                 inv_z: vec![0.0; px_len],
+                hiz: BandHiZ::new(width, band_rows),
                 px_start,
                 px_end: px_start + px_len,
             }));
@@ -266,14 +381,18 @@ impl BandPool {
                         if let Some(packed) = clear_packed {
                             wb.color.fill(packed);
                             wb.inv_z.fill(0.0);
+                            wb.hiz.reset_clear();
+                        } else {
+                            wb.hiz.mark_all_dirty();
                         }
                         let mut band = Band {
                             color: &mut wb.color,
                             inv_z: &mut wb.inv_z,
+                            hiz: &mut wb.hiz,
                             width,
                             y0: band_y0,
                         };
-                        rasterize_band(&mut band, &projected, &textures, &sky_lut, fog);
+                        rasterize_band::<true>(&mut band, &projected, &textures, &sky_lut, fog);
                     }
 
                     // Drop Arc clones before signaling done so main thread's Arc::make_mut reuses buffers.
@@ -296,6 +415,7 @@ impl BandPool {
             num_threads,
             width,
             band0_px,
+            band0_hiz: BandHiZ::new(width, band0_rows),
             generation: 0,
             shared,
             worker_bufs,
@@ -306,13 +426,19 @@ impl BandPool {
     fn dispatch(&mut self, color: &mut [u32], inv_z: &mut [f32], pass: PoolPass<'_>) {
         let n_workers = self.worker_bufs.len();
         if n_workers == 0 {
+            if pass.clear_packed.is_some() {
+                self.band0_hiz.reset_clear();
+            } else {
+                self.band0_hiz.mark_all_dirty();
+            }
             let mut band = Band {
                 color,
                 inv_z,
+                hiz: &mut self.band0_hiz,
                 width: self.width,
                 y0: 0,
             };
-            rasterize_band(
+            rasterize_band::<true>(
                 &mut band,
                 pass.projected,
                 pass.textures,
@@ -348,13 +474,19 @@ impl BandPool {
 
         // Main thread renders band 0 directly in place.
         {
+            if pass.clear_packed.is_some() {
+                self.band0_hiz.reset_clear();
+            } else {
+                self.band0_hiz.mark_all_dirty();
+            }
             let mut band0 = Band {
                 color: &mut color[..self.band0_px],
                 inv_z: &mut inv_z[..self.band0_px],
+                hiz: &mut self.band0_hiz,
                 width: self.width,
                 y0: 0,
             };
-            rasterize_band(
+            rasterize_band::<true>(
                 &mut band0,
                 pass.projected,
                 pass.textures,
@@ -401,11 +533,14 @@ pub struct Framebuffer {
     pub color: Vec<u32>,
     pub inv_z: Vec<f32>,
     projected: Arc<Vec<ProjectedTri>>,
+    visible_indices: Vec<u32>,
+    single_hiz: BandHiZ,
     sky_lut: Arc<SkyLut>,
     tex_cache_key: (usize, usize),
     tex_cache: Arc<Vec<Texture>>,
     clean_clear: Option<u32>,
     num_threads: usize,
+    hiz_enabled: bool,
     pool: Option<BandPool>,
 }
 
@@ -421,11 +556,14 @@ impl Framebuffer {
             color: vec![0; width * height],
             inv_z: vec![0.0; width * height],
             projected: Arc::new(Vec::with_capacity(1024)),
+            visible_indices: Vec::with_capacity(1024),
+            single_hiz: BandHiZ::new(width, height),
             sky_lut: Arc::new(SkyLut::default()),
             tex_cache_key: (0, 0),
             tex_cache: Arc::new(Vec::new()),
             clean_clear: None,
             num_threads,
+            hiz_enabled: true,
             pool: None,
         }
     }
@@ -449,6 +587,29 @@ impl Framebuffer {
     pub fn draw_triangles(
         &mut self,
         tris: &[Tri],
+        textures: &[Texture],
+        cam: &Camera,
+        cfg: &RenderConfig,
+    ) -> usize {
+        self.draw_triangles_inner(tris, None, textures, cam, cfg)
+    }
+
+    /// Draws `tris` using hierarchical BVH frustum culling before projection and clipping.
+    pub fn draw_triangles_bvh(
+        &mut self,
+        tris: &[Tri],
+        bvh: &Bvh,
+        textures: &[Texture],
+        cam: &Camera,
+        cfg: &RenderConfig,
+    ) -> usize {
+        self.draw_triangles_inner(tris, Some(bvh), textures, cam, cfg)
+    }
+
+    fn draw_triangles_inner(
+        &mut self,
+        tris: &[Tri],
+        bvh: Option<&Bvh>,
         textures: &[Texture],
         cam: &Camera,
         cfg: &RenderConfig,
@@ -495,13 +656,29 @@ impl Framebuffer {
         let mut has_sky = false;
 
         // Phase 1: cull, clip against near plane, shade, and project into a reusable buffer.
+        if let Some(bvh) = bvh {
+            // Add a 1 px safety margin per edge so float rounding never drops border triangles.
+            let frustum = Frustum::from_camera(
+                cam.pos,
+                right,
+                up,
+                forward,
+                wf + 2.0,
+                hf + 2.0,
+                focal,
+                cam.near,
+                None,
+            );
+            bvh.query_frustum(&frustum, &mut self.visible_indices);
+        }
+
         let projected_vec = Arc::make_mut(&mut self.projected);
         projected_vec.clear();
-        for tri in tris {
+        let mut process_tri = |tri: &Tri| {
             let n = tri.normal();
             // World-space backface culling
             if n.dot(cam.pos - tri.p0) <= 0.0 {
-                continue;
+                return;
             }
 
             let v0 = ClipVert {
@@ -522,7 +699,7 @@ impl Framebuffer {
 
             let (clipped, count) = clip_near(v0, v1, v2, cam.near);
             if count == 0 {
-                continue;
+                return;
             }
 
             let ndotl = n.dot(cfg.light_dir).max(0.0);
@@ -593,6 +770,16 @@ impl Framebuffer {
                     projected_vec.push(proj);
                 }
             }
+        };
+
+        if bvh.is_some() {
+            for &idx in &self.visible_indices {
+                process_tri(&tris[idx as usize]);
+            }
+        } else {
+            for tri in tris {
+                process_tri(tri);
+            }
         }
 
         let drawn = projected_vec.len();
@@ -615,13 +802,23 @@ impl Framebuffer {
         let clear_packed = self.clean_clear.take();
 
         if n_threads <= 1 || drawn < MT_TRI_THRESHOLD {
+            if clear_packed.is_some() {
+                self.single_hiz.reset_clear();
+            } else {
+                self.single_hiz.mark_all_dirty();
+            }
             let mut band = Band {
                 color: &mut self.color,
                 inv_z: &mut self.inv_z,
+                hiz: &mut self.single_hiz,
                 width,
                 y0: 0,
             };
-            rasterize_band(&mut band, &self.projected, textures, &self.sky_lut, fog);
+            if self.hiz_enabled {
+                rasterize_band::<true>(&mut band, &self.projected, textures, &self.sky_lut, fog);
+            } else {
+                rasterize_band::<false>(&mut band, &self.projected, textures, &self.sky_lut, fog);
+            }
         } else {
             let tex_arc = self.cached_textures(textures);
             let need_init = self
@@ -755,6 +952,8 @@ fn project_tri(
     let need_fog =
         style.allow_fog && ctx.fog_enabled && v0.pos.z.max(v1.pos.z).max(v2.pos.z) > ctx.fog_start;
 
+    // Slight safety slack guards against f32 interpolation rounding on grazing triangles.
+    let max_iz = iz0.max(iz1).max(iz2) * (1.0 + 1e-4) + 1e-6;
     Some(ProjectedTri {
         min_x,
         max_x,
@@ -791,6 +990,7 @@ fn project_tri(
         db_dx,
         db_dy,
         sort_iz: iz0 + iz1 + iz2,
+        max_iz,
         solid_packed: style.solid_packed,
         shade256: style.shade256,
         tex_id: style.tex_id,
@@ -935,7 +1135,7 @@ fn scanline_x_range(
     (x0 <= x1).then_some((tri.min_x + x0, tri.min_x + x1))
 }
 
-fn rasterize_band(
+fn rasterize_band<const USE_HIZ: bool>(
     band: &mut Band<'_>,
     projected: &[ProjectedTri],
     textures: &[Texture],
@@ -955,6 +1155,21 @@ fn rasterize_band(
         }
         let y0 = tri.min_y.max(band_y0);
         let y1 = tri.max_y.min(band_y1);
+
+        if USE_HIZ
+            && band.hiz.is_occluded(
+                band.inv_z,
+                band.width,
+                band_rows,
+                tri.min_x,
+                tri.max_x,
+                y0 - band_y0,
+                y1 - band_y0,
+                tri.max_iz,
+            )
+        {
+            continue;
+        }
 
         if tri.tex_id == SKY_TEX {
             let tex = &textures[sky_lut.tex_id as usize];
@@ -1047,6 +1262,7 @@ fn scan_sky(
             let color_slice = &mut band.color[local_row + x_start..=local_row + x_end];
             let sky_row = sky_lut.v_rows[y];
             let mut iz = iz_row + tri.diz_dx * ((x_start - tri.min_x) as f32);
+            let mut wrote = false;
 
             if sky_row.fade256 >= 256 {
                 let cap = sky_row.cap_color;
@@ -1054,6 +1270,7 @@ fn scan_sky(
                     if iz > *iz_cell {
                         *iz_cell = iz;
                         *col_cell = cap;
+                        wrote = true;
                     }
                     iz += tri.diz_dx;
                 }
@@ -1070,6 +1287,7 @@ fn scan_sky(
                         if iz > *iz_cell {
                             *iz_cell = iz;
                             *col_cell = row_pixels[tx];
+                            wrote = true;
                         }
                         iz += tri.diz_dx;
                     }
@@ -1084,10 +1302,14 @@ fn scan_sky(
                         if iz > *iz_cell {
                             *iz_cell = iz;
                             *col_cell = lerp_packed(row_pixels[tx], cap, fade);
+                            wrote = true;
                         }
                         iz += tri.diz_dx;
                     }
                 }
+            }
+            if wrote {
+                band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
             }
         }
     }
@@ -1118,6 +1340,7 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
             let inv_z_slice = &mut band.inv_z[local_row + x_start..=local_row + x_end];
             let color_slice = &mut band.color[local_row + x_start..=local_row + x_end];
             let mut iz = iz_row + tri.diz_dx * ((x_start - tri.min_x) as f32);
+            let mut wrote = false;
 
             for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
                 let (lr, lg, lb) = if GOURAUD {
@@ -1127,6 +1350,7 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
                 };
                 if iz > *iz_cell {
                     *iz_cell = iz;
+                    wrote = true;
                     let base = if GOURAUD {
                         modulate_xrgb8888(solid_packed, lr, lg, lb)
                     } else {
@@ -1146,6 +1370,9 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
                     };
                 }
                 iz += tri.diz_dx;
+            }
+            if wrote {
+                band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
             }
         }
     }
@@ -1190,6 +1417,7 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
 
             let mut x = x_start;
             let total_end = x_end + 1;
+            let mut wrote = false;
             while x < total_end {
                 let remaining = total_end - x;
                 let chunk = remaining.min(SPAN_SIZE);
@@ -1249,6 +1477,7 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                     };
                     if cur_iz > *iz_cell {
                         *iz_cell = cur_iz;
+                        wrote = true;
                         if FOG && cur_iz <= fog.iz_far {
                             *col_cell = fog.packed;
                         } else {
@@ -1288,6 +1517,9 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                     v0 = v1;
                 }
                 x = end_x;
+            }
+            if wrote {
+                band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
             }
         }
     }
@@ -1588,5 +1820,90 @@ mod tests {
         assert_eq!(mip_from_rho2(16.0), 2);
         assert_eq!(mip_from_rho2(64.0), 3);
         assert_eq!(mip_from_rho2(f32::NAN), 0);
+    }
+
+    #[test]
+    fn bvh_frustum_culling_matches_linear_scan_bit_for_bit() {
+        let tris = build_demo_room();
+        let bvh = crate::raycast::build_scene_bvh(&tris);
+        let cfg = test_cfg();
+
+        let poses = [
+            (Vec3::new(0.0, 1.6, 4.0), 0.0_f32, -0.08_f32),
+            (Vec3::new(1.5, 1.6, 1.0), 1.2, 0.15),
+            (Vec3::new(-2.0, 1.6, -3.0), -2.4, -0.25),
+        ];
+
+        for (pos, yaw, pitch) in poses {
+            let cam = Camera {
+                pos,
+                yaw,
+                pitch,
+                fov_y_rad: 60.0_f32.to_radians(),
+                near: 0.05,
+            };
+            let mut fb_lin = Framebuffer::new(320, 180);
+            fb_lin.clear(cfg.fog_color);
+            let drawn_lin = fb_lin.draw_triangles(&tris, &[], &cam, &cfg);
+
+            let mut fb_bvh = Framebuffer::new(320, 180);
+            fb_bvh.clear(cfg.fog_color);
+            let drawn_bvh = fb_bvh.draw_triangles_bvh(&tris, &bvh, &[], &cam, &cfg);
+
+            assert_eq!(drawn_lin, drawn_bvh);
+            assert_eq!(fb_lin.color, fb_bvh.color);
+            assert_eq!(fb_lin.inv_z, fb_bvh.inv_z);
+        }
+    }
+
+    #[test]
+    fn hiz_occlusion_matches_reference_bit_for_bit() {
+        let mut tris = build_demo_room();
+        // Add an extra occluded stack behind a front wall to exercise tile rejection heavily.
+        tris.push(Tri::new(
+            Vec3::new(-1.5, 0.2, 1.0),
+            Vec3::new(1.5, 0.2, 1.0),
+            Vec3::new(1.5, 2.8, 1.0),
+            [200, 180, 140],
+        ));
+        tris.push(Tri::new(
+            Vec3::new(-1.5, 0.2, 1.0),
+            Vec3::new(1.5, 2.8, 1.0),
+            Vec3::new(-1.5, 2.8, 1.0),
+            [200, 180, 140],
+        ));
+        for depth in 2..12 {
+            let z = -(depth as f32);
+            tris.push(Tri::new(
+                Vec3::new(-1.2, 0.4, z),
+                Vec3::new(1.2, 0.4, z),
+                Vec3::new(0.0, 2.6, z),
+                [40, 220, 80],
+            ));
+        }
+
+        let cam = test_cam();
+        let cfg = test_cfg();
+
+        let mut fb_ref = Framebuffer::new(320, 180);
+        fb_ref.num_threads = 1;
+        fb_ref.hiz_enabled = false;
+        fb_ref.clear(cfg.fog_color);
+        fb_ref.draw_triangles(&tris, &[], &cam, &cfg);
+
+        let mut fb_hiz_st = Framebuffer::new(320, 180);
+        fb_hiz_st.num_threads = 1;
+        fb_hiz_st.clear(cfg.fog_color);
+        fb_hiz_st.draw_triangles(&tris, &[], &cam, &cfg);
+
+        let mut fb_hiz_mt = Framebuffer::new(320, 180);
+        fb_hiz_mt.num_threads = 4;
+        fb_hiz_mt.clear(cfg.fog_color);
+        fb_hiz_mt.draw_triangles(&tris, &[], &cam, &cfg);
+
+        assert_eq!(fb_ref.color, fb_hiz_st.color);
+        assert_eq!(fb_ref.inv_z, fb_hiz_st.inv_z);
+        assert_eq!(fb_ref.color, fb_hiz_mt.color);
+        assert_eq!(fb_ref.inv_z, fb_hiz_mt.inv_z);
     }
 }

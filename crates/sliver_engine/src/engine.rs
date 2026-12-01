@@ -9,7 +9,7 @@ use crate::scene::{
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
 use crate::wad;
-use sliver_math::Vec3;
+use sliver_math::{Bvh, Vec3};
 use std::path::Path;
 use std::time::Instant;
 
@@ -143,6 +143,8 @@ struct PendingSample {
 pub struct Engine {
     collision_tris: Vec<Tri>,
     world_tris: Vec<Tri>,
+    world_bvh: Bvh,
+    collision_bvh: Bvh,
     world_textures: Vec<Texture>,
     lighting: Option<SceneLighting>,
     is_external_map: bool,
@@ -201,6 +203,8 @@ impl Engine {
 
         let thresh_idx = 2usize; // default threshold: 12 deg
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
+        let collision_bvh = raycast::build_scene_bvh(&collision_tris);
+        let world_bvh = raycast::build_scene_bvh(&world_tris);
 
         let eye_offset = Vec3::new(0.0, world.eye_height - world.walk_cfg.radius, 0.0);
         let walker = Walker::new(world.walk_cfg, world.body_start);
@@ -230,7 +234,9 @@ impl Engine {
 
         Self {
             collision_tris,
+            collision_bvh,
             world_tris,
+            world_bvh,
             world_textures: world.textures,
             lighting,
             is_external_map: world.is_external_map,
@@ -289,6 +295,8 @@ impl Engine {
     pub fn cycle_sliver_threshold(&mut self) {
         self.thresh_idx = (self.thresh_idx + 1) % THRESHOLDS.len();
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
+        self.collision_bvh = raycast::build_scene_bvh(&self.collision_tris);
+        self.world_bvh = raycast::build_scene_bvh(&self.world_tris);
     }
 
     pub fn toggle_fog(&mut self) {
@@ -297,8 +305,14 @@ impl Engine {
 
     pub fn raycast_center(&self) -> Option<(usize, f32, bool)> {
         let (_, _, forward) = self.cam.basis();
-        raycast::raycast(&self.collision_tris, self.cam.pos, forward, 100.0)
-            .map(|(i, hit)| (i, hit.t, hit.front_face))
+        raycast::raycast_bvh(
+            &self.collision_bvh,
+            &self.collision_tris,
+            self.cam.pos,
+            forward,
+            100.0,
+        )
+        .map(|(i, hit)| (i, hit.t, hit.front_face))
     }
 
     pub fn toggle_playground(&mut self) {
@@ -429,8 +443,13 @@ impl Engine {
             self.prev_body_pos = self.walker.pos;
             self.prev_bob = self.bob;
 
-            self.walker
-                .tick(&self.collision_tris, STEP, wish_dir, self.jump_queued);
+            self.walker.tick_bvh(
+                &self.collision_tris,
+                &self.collision_bvh,
+                STEP,
+                wish_dir,
+                self.jump_queued,
+            );
             self.jump_queued = false;
 
             let speed = Vec3::new(self.walker.vel.x, 0.0, self.walker.vel.z).len();
@@ -475,7 +494,12 @@ impl Engine {
             && let Some(l) = self.lighting.as_mut()
         {
             let (_, _, cam_fwd) = render_cam.basis();
-            l.update_frame(&mut self.world_tris, render_cam.pos, cam_fwd);
+            l.update_frame(
+                &mut self.world_tris,
+                &self.world_bvh,
+                render_cam.pos,
+                cam_fwd,
+            );
         }
         let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
 
@@ -503,6 +527,7 @@ impl Engine {
                 h,
                 &StereoScene {
                     world_tris: &self.world_tris,
+                    world_bvh: Some(&self.world_bvh),
                     extra_tris,
                     textures: &self.world_textures,
                     cam: &render_cam,
@@ -517,8 +542,9 @@ impl Engine {
             let clear_ms = t_clear.elapsed().as_secs_f32() * 1000.0;
 
             let t_rast = Instant::now();
-            let mut drawn = self.fb.draw_triangles(
+            let mut drawn = self.fb.draw_triangles_bvh(
                 &self.world_tris,
+                &self.world_bvh,
                 &self.world_textures,
                 &render_cam,
                 &self.cfg,
