@@ -12,10 +12,10 @@ pub struct RayHit {
     pub front_face: bool,
 }
 
-/// Moller-Trumbore ray / triangle test.
+/// Moller-Trumbore ray / triangle test over `(1e-8, t_max)`.
 /// Winding is CCW, normal = (p1 - p0) x (p2 - p0), same as the engine's `Tri::normal`.
 /// Returns `None` if the ray is parallel, misses, or hits outside (0, t_max).
-#[inline]
+#[inline(always)]
 pub fn ray_triangle(
     origin: Vec3,
     dir: Vec3,
@@ -24,13 +24,28 @@ pub fn ray_triangle(
     p2: Vec3,
     t_max: f32,
 ) -> Option<RayHit> {
-    const EPS: f32 = 1e-8;
+    ray_triangle_range(origin, dir, p0, p1, p2, 1e-8, t_max)
+}
+
+/// Moller-Trumbore ray / triangle test over the open interval `(t_min, t_max)`.
+/// Works with both normalized and unnormalized `dir` (such as visibility segments).
+#[inline]
+pub fn ray_triangle_range(
+    origin: Vec3,
+    dir: Vec3,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    t_min: f32,
+    t_max: f32,
+) -> Option<RayHit> {
+    const DET_EPS: f32 = 1e-12;
 
     let e1 = p1 - p0;
     let e2 = p2 - p0;
     let h = dir.cross(e2);
     let det = e1.dot(h);
-    if det.abs() < EPS {
+    if det.abs() < DET_EPS {
         return None; // ray parallel to the triangle plane (or degenerate triangle)
     }
 
@@ -48,7 +63,7 @@ pub fn ray_triangle(
     }
 
     let t = inv_det * e2.dot(q);
-    if t > EPS && t < t_max {
+    if t > t_min && t < t_max {
         Some(RayHit {
             t,
             u,

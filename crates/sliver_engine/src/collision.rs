@@ -1,5 +1,5 @@
 use crate::scene::Tri;
-use sliver_math::{SphereContact, Vec3, sphere_triangle};
+use sliver_math::{Aabb, Bvh, SphereContact, Vec3, sphere_triangle};
 
 /// Distance kept between the sphere and a surface after push-out.
 const SKIN: f32 = 1e-4;
@@ -37,6 +37,27 @@ fn deepest_contact(tris: &[Tri], center: Vec3, radius: f32) -> Option<(usize, Sp
     for (i, t) in tris.iter().enumerate() {
         if let Some(c) = sphere_triangle(center, radius, t.p0, t.p1, t.p2)
             && best.is_none_or(|(_, b)| c.depth > b.depth)
+        {
+            best = Some((i, c));
+        }
+    }
+    best
+}
+
+/// Deepest overlapping triangle among BVH candidate indices.
+/// Tie-breaks by lower triangle index so results match linear scan deterministically.
+fn deepest_contact_indexed(
+    tris: &[Tri],
+    candidates: &[u32],
+    center: Vec3,
+    radius: f32,
+) -> Option<(usize, SphereContact)> {
+    let mut best: Option<(usize, SphereContact)> = None;
+    for &idx_u32 in candidates {
+        let i = idx_u32 as usize;
+        let t = &tris[i];
+        if let Some(c) = sphere_triangle(center, radius, t.p0, t.p1, t.p2)
+            && best.is_none_or(|(bi, b)| c.depth > b.depth || (c.depth == b.depth && i < bi))
         {
             best = Some((i, c));
         }
@@ -96,6 +117,62 @@ pub fn move_sphere(
         p = p + step;
         for _ in 0..MAX_PUSH_ITERS {
             let Some((tri, c)) = deepest_contact(tris, p, radius) else {
+                break;
+            };
+            p = p + c.normal * (c.depth + SKIN);
+            record(out, tri, &c, vel);
+        }
+    }
+
+    for c in out.iter_mut() {
+        c.fresh = !prev.iter().any(|q| q.normal.dot(c.normal) > SAME_PLANE_COS);
+    }
+    p
+}
+
+/// Moves a sphere by `vel * dt` against a triangle list accelerated by a BVH.
+/// Reuses `cand_buf` for zero heap allocations per call.
+#[allow(clippy::too_many_arguments)]
+pub fn move_sphere_bvh(
+    tris: &[Tri],
+    bvh: &Bvh,
+    cand_buf: &mut Vec<u32>,
+    pos: Vec3,
+    radius: f32,
+    vel: Vec3,
+    dt: f32,
+    prev: &[Contact],
+    out: &mut Vec<Contact>,
+) -> Vec3 {
+    out.clear();
+    let delta = vel * dt;
+    let dist = delta.len();
+    let steps = ((dist / (radius * 0.5)).ceil() as usize).clamp(1, MAX_SUBSTEPS);
+    let step = delta * (1.0 / steps as f32);
+
+    let end = pos + delta;
+    let pad = radius * 2.5 + 0.1;
+    let pad_v = Vec3::new(pad, pad, pad);
+    let mut query_box = Aabb::new(pos.min_comp(end) - pad_v, pos.max_comp(end) + pad_v);
+    bvh.query_aabb(query_box, cand_buf);
+
+    let safe_margin = radius + 1e-3;
+    let mut p = pos;
+    for _ in 0..steps {
+        p = p + step;
+        for _ in 0..MAX_PUSH_ITERS {
+            // Re-query only if push-out moves the sphere near the padded box boundary.
+            if p.x - safe_margin < query_box.min.x
+                || p.x + safe_margin > query_box.max.x
+                || p.y - safe_margin < query_box.min.y
+                || p.y + safe_margin > query_box.max.y
+                || p.z - safe_margin < query_box.min.z
+                || p.z + safe_margin > query_box.max.z
+            {
+                query_box = Aabb::new(p - pad_v, p + pad_v);
+                bvh.query_aabb(query_box, cand_buf);
+            }
+            let Some((tri, c)) = deepest_contact_indexed(tris, cand_buf, p, radius) else {
                 break;
             };
             p = p + c.normal * (c.depth + SKIN);
@@ -184,5 +261,43 @@ mod tests {
         let mut second = Vec::new();
         move_sphere(&tris, start, R, vel, 0.1, &first, &mut second);
         assert!(!second[0].fresh);
+    }
+
+    #[test]
+    fn move_sphere_bvh_matches_linear_scan() {
+        let tris = build_demo_room();
+        let bvh = crate::raycast::build_scene_bvh(&tris);
+        let mut cand = Vec::new();
+
+        let cases = [
+            (Vec3::new(0.3, 0.4, 0.6), Vec3::new(0.0, -1.0, 0.0)),
+            (Vec3::new(2.0, 1.5, -9.6), Vec3::new(1.0, 0.0, -2.0)),
+            (Vec3::new(-4.5, 0.5, -9.6), Vec3::new(-2.0, -1.5, -2.0)),
+        ];
+
+        for (start, vel) in cases {
+            let mut out_lin = Vec::new();
+            let mut out_bvh = Vec::new();
+            let p_lin = move_sphere(&tris, start, R, vel, 0.1, &[], &mut out_lin);
+            let p_bvh = move_sphere_bvh(
+                &tris,
+                &bvh,
+                &mut cand,
+                start,
+                R,
+                vel,
+                0.1,
+                &[],
+                &mut out_bvh,
+            );
+
+            assert_eq!(p_lin, p_bvh);
+            assert_eq!(out_lin.len(), out_bvh.len());
+            for (a, b) in out_lin.iter().zip(&out_bvh) {
+                assert_eq!(a.tri, b.tri);
+                assert_eq!(a.normal, b.normal);
+                assert_eq!(a.depth, b.depth);
+            }
+        }
     }
 }

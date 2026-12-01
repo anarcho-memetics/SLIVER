@@ -711,6 +711,9 @@ dependencies = [
 [[package]]
 name = "sliver_baker"
 version = "0.1.0"
+dependencies = [
+ "sliver_math",
+]
 
 [[package]]
 name = "sliver_engine"

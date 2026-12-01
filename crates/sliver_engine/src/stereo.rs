@@ -1,5 +1,6 @@
 use crate::raster::{Camera, Framebuffer, RenderConfig};
 use crate::scene::{Texture, Tri};
+use sliver_math::Bvh;
 
 const INVALID_PX: u32 = u32::MAX;
 
@@ -55,6 +56,7 @@ impl StereoConfig {
 /// Borrowed scene data rendered twice (left and right eye) by `StereoRenderer`.
 pub struct StereoScene<'a> {
     pub world_tris: &'a [Tri],
+    pub world_bvh: Option<&'a Bvh>,
     pub extra_tris: &'a [Tri],
     pub textures: &'a [Texture],
     pub cam: &'a Camera,
@@ -142,8 +144,17 @@ impl StereoRenderer {
             };
 
             eye_fb.clear(scene.cfg.fog_color);
-            total_drawn +=
-                eye_fb.draw_triangles(scene.world_tris, scene.textures, &eye_cam, scene.cfg);
+            total_drawn += if let Some(bvh) = scene.world_bvh {
+                eye_fb.draw_triangles_bvh(
+                    scene.world_tris,
+                    bvh,
+                    scene.textures,
+                    &eye_cam,
+                    scene.cfg,
+                )
+            } else {
+                eye_fb.draw_triangles(scene.world_tris, scene.textures, &eye_cam, scene.cfg)
+            };
             if !scene.extra_tris.is_empty() {
                 total_drawn += eye_fb.draw_triangles(scene.extra_tris, &[], &eye_cam, scene.cfg);
             }
@@ -336,6 +347,7 @@ mod tests {
             out_h,
             &StereoScene {
                 world_tris: &tris,
+                world_bvh: None,
                 extra_tris: &[],
                 textures: &[],
                 cam: &cam,
@@ -375,6 +387,7 @@ mod tests {
             out_h,
             &StereoScene {
                 world_tris: &tris,
+                world_bvh: None,
                 extra_tris: &[],
                 textures: &[],
                 cam: &cam,

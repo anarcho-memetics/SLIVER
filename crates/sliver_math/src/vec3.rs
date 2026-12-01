@@ -67,6 +67,44 @@ impl Vec3 {
             z: -self.x * s + self.z * c,
         }
     }
+
+    #[inline(always)]
+    pub const fn from_array(a: [f32; 3]) -> Self {
+        Self::new(a[0], a[1], a[2])
+    }
+
+    #[inline(always)]
+    pub const fn to_array(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    #[inline(always)]
+    pub fn min_comp(self, other: Self) -> Self {
+        Self::new(
+            self.x.min(other.x),
+            self.y.min(other.y),
+            self.z.min(other.z),
+        )
+    }
+
+    #[inline(always)]
+    pub fn max_comp(self, other: Self) -> Self {
+        Self::new(
+            self.x.max(other.x),
+            self.y.max(other.y),
+            self.z.max(other.z),
+        )
+    }
+
+    /// Returns the component indexed by axis (`0` = X, `1` = Y, otherwise Z).
+    #[inline(always)]
+    pub fn axis(self, index: usize) -> f32 {
+        match index {
+            0 => self.x,
+            1 => self.y,
+            _ => self.z,
+        }
+    }
 }
 
 impl Add for Vec3 {

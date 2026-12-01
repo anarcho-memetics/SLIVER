@@ -2,6 +2,9 @@ target/
 /target/
 **/*.rs.bk
 *.pdb
+*.apk
+*jks
+*.local.ps1
 .vscode/
 .idea/
 .DS_Store

@@ -4,4 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Zero external dependencies: std only
+# Workspace-only dependency (zero external crates)
+sliver_math = { path = "../sliver_math" }
