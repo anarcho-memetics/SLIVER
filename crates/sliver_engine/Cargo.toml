@@ -14,4 +14,5 @@ required-features = ["desktop"]
 
 [dependencies]
 sliver_math = { path = "../sliver_math" }
+sliver_baker = { path = "../sliver_baker" }
 minifb = { version = "0.27", optional = true }

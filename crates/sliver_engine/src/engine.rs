@@ -1,4 +1,5 @@
 use crate::controller::{WalkConfig, Walker};
+use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{Camera, Framebuffer, RenderConfig};
 use crate::raycast;
@@ -28,6 +29,8 @@ pub struct World {
     pub default_fog_end: f32,
     pub eye_height: f32,
     pub walk_cfg: WalkConfig,
+    pub light_hints: Vec<wad::WadLightHint>,
+    pub light_seeds: Vec<Vec3>,
 }
 
 impl World {
@@ -37,6 +40,8 @@ impl World {
             name: "demo_room".into(),
             tris: build_demo_room(),
             textures: Vec::new(),
+            light_hints: Vec::new(),
+            light_seeds: Vec::new(),
             sky_tex_id: None,
             is_external_map: false,
             body_start: Vec3::new(0.0, walk_cfg.radius, 4.2),
@@ -75,6 +80,8 @@ impl World {
             default_fog_end: 55.0,
             eye_height: 41.0 * (1.2 / 36.0),
             walk_cfg,
+            light_hints: map.lights,
+            light_seeds: map.seed_points,
         }
     }
 
@@ -88,6 +95,8 @@ impl World {
                 .to_string(),
             tris,
             textures: Vec::new(),
+            light_hints: Vec::new(),
+            light_seeds: Vec::new(),
             sky_tex_id: None,
             is_external_map: true,
             body_start: Vec3::new(0.0, 1.5, 8.0),
@@ -123,6 +132,7 @@ pub struct FrameReport {
 
 struct PendingSample {
     phys_ms: f32,
+    light_ms: f32,
     clear_ms: f32,
     rast_ms: f32,
     frame_ms: f32,
@@ -131,8 +141,10 @@ struct PendingSample {
 
 /// Headless engine core: physics, camera, rasterizer, stereo SBS, and rolling profiler.
 pub struct Engine {
+    collision_tris: Vec<Tri>,
     world_tris: Vec<Tri>,
     world_textures: Vec<Texture>,
+    lighting: Option<SceneLighting>,
     is_external_map: bool,
     thresh_idx: usize,
     sliver_count: usize,
@@ -157,9 +169,38 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(width: usize, height: usize, mut world: World) -> Self {
+    pub fn new(width: usize, height: usize, world: World) -> Self {
+        let collision_tris = world.tris;
+        let (mut world_tris, lighting) = if !world.is_external_map {
+            let (lights, seeds) = demo_room_lights();
+            let (rt, st) = SceneLighting::bake(
+                &collision_tris,
+                &world.textures,
+                &lights,
+                &seeds,
+                0.06,
+                2.0,
+                false,
+            );
+            (rt, Some(st))
+        } else if !world.light_hints.is_empty() || !world.light_seeds.is_empty() {
+            let (lights, seeds) = lights_from_wad_hints(&world.light_hints, &world.light_seeds);
+            let (rt, st) = SceneLighting::bake(
+                &collision_tris,
+                &world.textures,
+                &lights,
+                &seeds,
+                0.04,
+                2.4,
+                true,
+            );
+            (rt, Some(st))
+        } else {
+            (collision_tris.clone(), None)
+        };
+
         let thresh_idx = 2usize; // default threshold: 12 deg
-        let sliver_count = tag_slivers(&mut world.tris, THRESHOLDS[thresh_idx]);
+        let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
 
         let eye_offset = Vec3::new(0.0, world.eye_height - world.walk_cfg.radius, 0.0);
         let walker = Walker::new(world.walk_cfg, world.body_start);
@@ -178,6 +219,7 @@ impl Engine {
         let cfg = RenderConfig {
             debug_slivers: false,
             textures_enabled: true,
+            vertex_lighting: lighting.is_some(),
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.5,
@@ -187,8 +229,10 @@ impl Engine {
         };
 
         Self {
-            world_tris: world.tris,
+            collision_tris,
+            world_tris,
             world_textures: world.textures,
+            lighting,
             is_external_map: world.is_external_map,
             thresh_idx,
             sliver_count,
@@ -253,7 +297,7 @@ impl Engine {
 
     pub fn raycast_center(&self) -> Option<(usize, f32, bool)> {
         let (_, _, forward) = self.cam.basis();
-        raycast::raycast(&self.world_tris, self.cam.pos, forward, 100.0)
+        raycast::raycast(&self.collision_tris, self.cam.pos, forward, 100.0)
             .map(|(i, hit)| (i, hit.t, hit.front_face))
     }
 
@@ -262,11 +306,23 @@ impl Engine {
             return;
         }
         self.in_playground = !self.in_playground;
-        self.world_tris = if self.in_playground {
-            build_playground()
+        let (raw_tris, (lights, seeds), max_edge_len) = if self.in_playground {
+            (build_playground(), playground_lights(), 4.0)
         } else {
-            build_demo_room()
+            (build_demo_room(), demo_room_lights(), 2.0)
         };
+        self.collision_tris = raw_tris;
+        let (baked_tris, lighting) = SceneLighting::bake(
+            &self.collision_tris,
+            &self.world_textures,
+            &lights,
+            &seeds,
+            0.06,
+            max_edge_len,
+            false,
+        );
+        self.world_tris = baked_tris;
+        self.lighting = Some(lighting);
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
@@ -279,6 +335,21 @@ impl Engine {
         self.prev_bob = self.bob;
         self.jump_queued = false;
         self.cfg.fog_end = if self.in_playground { 48.0 } else { 20.0 };
+    }
+
+    pub fn toggle_lighting(&mut self) -> bool {
+        if self.lighting.is_some() {
+            self.cfg.vertex_lighting = !self.cfg.vertex_lighting;
+        }
+        self.cfg.vertex_lighting
+    }
+
+    pub fn toggle_flashlight(&mut self) -> bool {
+        if let Some(l) = self.lighting.as_mut() {
+            l.flashlight_on = !l.flashlight_on;
+            return l.flashlight_on;
+        }
+        false
     }
 
     pub fn toggle_slow_mo(&mut self) -> bool {
@@ -359,7 +430,7 @@ impl Engine {
             self.prev_bob = self.bob;
 
             self.walker
-                .tick(&self.world_tris, STEP, wish_dir, self.jump_queued);
+                .tick(&self.collision_tris, STEP, wish_dir, self.jump_queued);
             self.jump_queued = false;
 
             let speed = Vec3::new(self.walker.vel.x, 0.0, self.walker.vel.z).len();
@@ -398,9 +469,24 @@ impl Engine {
             near: self.cam.near,
         };
 
-        let spinner_buf;
+        // 1.5) Dynamic lighting pass (runs ONCE per frame before BandPool / SBS eyes).
+        let t_light = Instant::now();
+        if self.cfg.vertex_lighting
+            && let Some(l) = self.lighting.as_mut()
+        {
+            let (_, _, cam_fwd) = render_cam.basis();
+            l.update_frame(&mut self.world_tris, render_cam.pos, cam_fwd);
+        }
+        let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
+
+        let mut spinner_buf;
         let extra_tris: &[Tri] = if !self.is_external_map {
             spinner_buf = build_spinner(self.elapsed * 1.1, Vec3::new(0.0, 2.5, -4.0));
+            if self.cfg.vertex_lighting
+                && let Some(l) = self.lighting.as_ref()
+            {
+                l.shade_dynamic_tris(&mut spinner_buf, Vec3::new(0.0, 2.5, -4.0));
+            }
             &spinner_buf
         } else {
             &[]
@@ -451,6 +537,7 @@ impl Engine {
 
         self.pending_sample = Some(PendingSample {
             phys_ms,
+            light_ms,
             clear_ms,
             rast_ms,
             frame_ms,
@@ -469,6 +556,7 @@ impl Engine {
         if let Some(p) = self.pending_sample.take() {
             self.perf.push(FrameSample {
                 phys_ms: p.phys_ms,
+                light_ms: p.light_ms,
                 clear_ms: p.clear_ms,
                 rast_ms: p.rast_ms,
                 present_ms,

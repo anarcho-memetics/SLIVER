@@ -118,6 +118,8 @@ pub struct Tri {
     pub uv1: [f32; 2],
     pub uv2: [f32; 2],
     pub color: [u8; 3],
+    /// Per-vertex RGB light (`0..=255`) for Variant 7A Gouraud shading (`[p0, p1, p2]`).
+    pub vlight: [[u8; 3]; 3],
     /// Per-triangle light level (`0..=255`, used to modulate textured surfaces).
     pub light: u8,
     /// Index into the scene texture table, or `NO_TEX` for solid-colored triangles.
@@ -135,6 +137,7 @@ impl Tri {
             uv1: [0.0, 0.0],
             uv2: [0.0, 0.0],
             color,
+            vlight: [[255, 255, 255]; 3],
             light: 255,
             tex_id: NO_TEX,
             is_sliver: false,
@@ -161,6 +164,7 @@ impl Tri {
             uv1,
             uv2,
             color,
+            vlight: [[light, light, light]; 3],
             light,
             tex_id,
             is_sliver: false,

@@ -286,7 +286,11 @@ mod tests {
         let sub = subdivide_mesh(&wall, SubdivConfig::default());
         let report = audit_mesh_slivers(&sub, 0.05);
 
-        assert!(report.max_edge_len <= 2.001, "max edge was {}", report.max_edge_len);
+        assert!(
+            report.max_edge_len <= 2.001,
+            "max edge was {}",
+            report.max_edge_len
+        );
         assert_eq!(report.sliver_count, 0, "min ratio was {}", report.min_ratio);
 
         // Verify total area and positive Z winding are preserved exactly
@@ -299,7 +303,10 @@ mod tests {
             assert!(cr[2] > 0.0, "winding flipped on subdivided triangle");
             total_area += 0.5 * cr[2];
         }
-        assert!((total_area - 20.0).abs() < 1e-4, "area drifted: {total_area}");
+        assert!(
+            (total_area - 20.0).abs() < 1e-4,
+            "area drifted: {total_area}"
+        );
     }
 
     #[test]

@@ -709,10 +709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sliver_baker"
+version = "0.1.0"
+
+[[package]]
 name = "sliver_engine"
 version = "0.1.0"
 dependencies = [
  "minifb",
+ "sliver_baker",
  "sliver_math",
 ]
 

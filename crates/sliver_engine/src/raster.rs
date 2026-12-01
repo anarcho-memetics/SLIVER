@@ -1,4 +1,5 @@
 use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use sliver_baker::gouraud::{LightStepper16, RgbLightFp16, modulate_xrgb8888};
 use sliver_math::Vec3;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -40,6 +41,7 @@ impl Camera {
 pub struct RenderConfig {
     pub debug_slivers: bool,
     pub textures_enabled: bool,
+    pub vertex_lighting: bool,
     pub fog_enabled: bool,
     pub fog_color: [u8; 3],
     pub fog_start: f32,
@@ -62,6 +64,8 @@ struct FogParams {
 struct ClipVert {
     pos: Vec3,
     uv: [f32; 2],
+    /// Per-vertex RGB light in `0.0..=256.0` (used for Variant 7A Gouraud shading).
+    rgb: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +87,7 @@ struct TriStyle {
     shade256: u32,
     solid_packed: u32,
     allow_fog: bool,
+    use_gouraud: bool,
 }
 #[derive(Clone, Copy)]
 struct SkyRow {
@@ -125,12 +130,22 @@ struct ProjectedTri {
     vz_base: f32,
     dvz_dx: f32,
     dvz_dy: f32,
+    r_base: f32,
+    dr_dx: f32,
+    dr_dy: f32,
+    g_base: f32,
+    dg_dx: f32,
+    dg_dy: f32,
+    b_base: f32,
+    db_dx: f32,
+    db_dy: f32,
     /// Descending sort key (`iz0 + iz1 + iz2`) for front-to-back overdraw rejection.
     sort_iz: f32,
     solid_packed: u32,
     shade256: u32,
     tex_id: u16,
     need_fog: bool,
+    use_gouraud: bool,
 }
 
 struct Band<'a> {
@@ -492,14 +507,17 @@ impl Framebuffer {
             let v0 = ClipVert {
                 pos: cam.world_to_view(tri.p0, right, up, forward),
                 uv: tri.uv0,
+                rgb: vlight_to_f32(tri.vlight[0]),
             };
             let v1 = ClipVert {
                 pos: cam.world_to_view(tri.p1, right, up, forward),
                 uv: tri.uv1,
+                rgb: vlight_to_f32(tri.vlight[1]),
             };
             let v2 = ClipVert {
                 pos: cam.world_to_view(tri.p2, right, up, forward),
                 uv: tri.uv2,
+                rgb: vlight_to_f32(tri.vlight[2]),
             };
 
             let (clipped, count) = clip_near(v0, v1, v2, cam.near);
@@ -525,10 +543,18 @@ impl Framebuffer {
                 NO_TEX
             };
 
+            let use_gouraud = cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri;
             let (shade256, solid_packed) = if tex_id == SKY_TEX {
                 (256, 0)
             } else if is_sky_tri {
                 (256, pack_rgb(tri.color[0], tri.color[1], tri.color[2]))
+            } else if use_gouraud {
+                let solid = if tex_id == NO_TEX {
+                    pack_rgb(tri.color[0], tri.color[1], tri.color[2])
+                } else {
+                    0
+                };
+                (256, solid)
             } else if tex_id != NO_TEX {
                 let light_norm = (tri.light as f32) / 255.0;
                 let sector_scale = 0.22 + 0.78 * light_norm;
@@ -556,6 +582,7 @@ impl Framebuffer {
                 shade256,
                 solid_packed,
                 allow_fog: !is_sky_tri,
+                use_gouraud,
             };
 
             for c in &clipped[..count] {
@@ -707,6 +734,24 @@ fn project_tri(
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         };
 
+    let (r_base, dr_dx, dr_dy, g_base, dg_dx, dg_dy, b_base, db_dx, db_dy) = if style.use_gouraud {
+        let rb = (e0_base * v0.rgb[0] + e1_base * v1.rgb[0] + e2_base * v2.rgb[0]) * inv_area;
+        let drx = (dx0 * v0.rgb[0] + dx1 * v1.rgb[0] + dx2 * v2.rgb[0]) * inv_area;
+        let dry = (dy0 * v0.rgb[0] + dy1 * v1.rgb[0] + dy2 * v2.rgb[0]) * inv_area;
+
+        let gb = (e0_base * v0.rgb[1] + e1_base * v1.rgb[1] + e2_base * v2.rgb[1]) * inv_area;
+        let dgx = (dx0 * v0.rgb[1] + dx1 * v1.rgb[1] + dx2 * v2.rgb[1]) * inv_area;
+        let dgy = (dy0 * v0.rgb[1] + dy1 * v1.rgb[1] + dy2 * v2.rgb[1]) * inv_area;
+
+        let bb = (e0_base * v0.rgb[2] + e1_base * v1.rgb[2] + e2_base * v2.rgb[2]) * inv_area;
+        let dbx = (dx0 * v0.rgb[2] + dx1 * v1.rgb[2] + dx2 * v2.rgb[2]) * inv_area;
+        let dby = (dy0 * v0.rgb[2] + dy1 * v1.rgb[2] + dy2 * v2.rgb[2]) * inv_area;
+
+        (rb, drx, dry, gb, dgx, dgy, bb, dbx, dby)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
     let need_fog =
         style.allow_fog && ctx.fog_enabled && v0.pos.z.max(v1.pos.z).max(v2.pos.z) > ctx.fog_start;
 
@@ -736,11 +781,21 @@ fn project_tri(
         vz_base,
         dvz_dx,
         dvz_dy,
+        r_base,
+        dr_dx,
+        dr_dy,
+        g_base,
+        dg_dx,
+        dg_dy,
+        b_base,
+        db_dx,
+        db_dy,
         sort_iz: iz0 + iz1 + iz2,
         solid_packed: style.solid_packed,
         shade256: style.shade256,
         tex_id: style.tex_id,
         need_fog,
+        use_gouraud: style.use_gouraud,
     })
 }
 
@@ -842,6 +897,44 @@ fn build_sky_lut(lut: &mut SkyLut, sky_tex_id: u16, tex: &Texture, cam: &Camera,
     }
 }
 
+#[inline(always)]
+fn scanline_x_range(
+    tri: &ProjectedTri,
+    e0_row: f32,
+    e1_row: f32,
+    e2_row: f32,
+) -> Option<(usize, usize)> {
+    let mut t_min = 0.0_f32;
+    let mut t_max = (tri.max_x - tri.min_x) as f32;
+
+    for (e, dx, inv_dx) in [
+        (e0_row, tri.dx0, tri.inv_dx0),
+        (e1_row, tri.dx1, tri.inv_dx1),
+        (e2_row, tri.dx2, tri.inv_dx2),
+    ] {
+        if dx > 0.0 && inv_dx != 0.0 {
+            let t = -e * inv_dx;
+            if t > t_min {
+                t_min = t;
+            }
+        } else if dx < 0.0 && inv_dx != 0.0 {
+            let t = -e * inv_dx;
+            if t < t_max {
+                t_max = t;
+            }
+        } else if e < 0.0 {
+            return None;
+        }
+    }
+
+    if t_min > t_max {
+        return None;
+    }
+    let x0 = t_min.ceil() as usize;
+    let x1 = t_max.floor() as usize;
+    (x0 <= x1).then_some((tri.min_x + x0, tri.min_x + x1))
+}
+
 fn rasterize_band(
     band: &mut Band<'_>,
     projected: &[ProjectedTri],
@@ -868,16 +961,39 @@ fn rasterize_band(
             scan_sky(band, y0, y1, tri, tex, sky_lut);
         } else if tri.tex_id != NO_TEX {
             let tex = &textures[tri.tex_id as usize];
-            match (tex.pow2.is_some(), tri.need_fog) {
-                (true, true) => scan_textured::<true, true>(band, y0, y1, tri, tex, fog),
-                (true, false) => scan_textured::<true, false>(band, y0, y1, tri, tex, fog),
-                (false, true) => scan_textured::<false, true>(band, y0, y1, tri, tex, fog),
-                (false, false) => scan_textured::<false, false>(band, y0, y1, tri, tex, fog),
+            match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
+                (true, true, true) => {
+                    scan_textured::<true, true, true>(band, y0, y1, tri, tex, fog)
+                }
+                (true, false, true) => {
+                    scan_textured::<true, false, true>(band, y0, y1, tri, tex, fog)
+                }
+                (false, true, true) => {
+                    scan_textured::<false, true, true>(band, y0, y1, tri, tex, fog)
+                }
+                (false, false, true) => {
+                    scan_textured::<false, false, true>(band, y0, y1, tri, tex, fog)
+                }
+                (true, true, false) => {
+                    scan_textured::<true, true, false>(band, y0, y1, tri, tex, fog)
+                }
+                (true, false, false) => {
+                    scan_textured::<true, false, false>(band, y0, y1, tri, tex, fog)
+                }
+                (false, true, false) => {
+                    scan_textured::<false, true, false>(band, y0, y1, tri, tex, fog)
+                }
+                (false, false, false) => {
+                    scan_textured::<false, false, false>(band, y0, y1, tri, tex, fog)
+                }
             }
-        } else if tri.need_fog {
-            scan_solid::<true>(band, y0, y1, tri, fog);
         } else {
-            scan_solid::<false>(band, y0, y1, tri, fog);
+            match (tri.need_fog, tri.use_gouraud) {
+                (true, true) => scan_solid::<true, true>(band, y0, y1, tri, fog),
+                (false, true) => scan_solid::<false, true>(band, y0, y1, tri, fog),
+                (true, false) => scan_solid::<true, false>(band, y0, y1, tri, fog),
+                (false, false) => scan_solid::<false, false>(band, y0, y1, tri, fog),
+            }
         }
     }
 }
@@ -885,34 +1001,29 @@ fn rasterize_band(
 /// Computes the exact covered horizontal pixel range `[x_start, x_end]` for one scanline
 /// by intersecting the three linear half-spaces `e_i + dx_i * t >= 0`.
 #[inline(always)]
-fn scanline_x_range(tri: &ProjectedTri, e0: f32, e1: f32, e2: f32) -> Option<(usize, usize)> {
-    let max_t = (tri.max_x - tri.min_x) as f32;
-    let mut t_lo = 0.0_f32;
-    let mut t_hi = max_t;
+fn make_scanline_light_stepper(
+    tri: &ProjectedTri,
+    dy: f32,
+    x_start: usize,
+    x_end: usize,
+) -> LightStepper16 {
+    let off0 = (x_start - tri.min_x) as f32;
+    let off1 = (x_end - tri.min_x) as f32;
+    let r_row = tri.r_base + tri.dr_dy * dy;
+    let g_row = tri.g_base + tri.dg_dy * dy;
+    let b_row = tri.b_base + tri.db_dy * dy;
 
-    for (e, dx, inv_dx) in [
-        (e0, tri.dx0, tri.inv_dx0),
-        (e1, tri.dx1, tri.inv_dx1),
-        (e2, tri.dx2, tri.inv_dx2),
-    ] {
-        if dx > 1e-7 {
-            t_lo = t_lo.max(-e * inv_dx);
-        } else if dx < -1e-7 {
-            t_hi = t_hi.min(-e * inv_dx);
-        } else if e < 0.0 {
-            return None;
-        }
-    }
-
-    if t_lo > t_hi {
-        return None;
-    }
-    let i0 = t_lo.ceil().max(0.0) as usize;
-    let i1 = t_hi.floor().min(max_t) as usize;
-    if i0 > i1 {
-        return None;
-    }
-    Some((tri.min_x + i0, tri.min_x + i1))
+    let start = RgbLightFp16 {
+        r: ((r_row + tri.dr_dx * off0).clamp(0.0, 256.0) * 65536.0) as i32,
+        g: ((g_row + tri.dg_dx * off0).clamp(0.0, 256.0) * 65536.0) as i32,
+        b: ((b_row + tri.db_dx * off0).clamp(0.0, 256.0) * 65536.0) as i32,
+    };
+    let end = RgbLightFp16 {
+        r: ((r_row + tri.dr_dx * off1).clamp(0.0, 256.0) * 65536.0) as i32,
+        g: ((g_row + tri.dg_dx * off1).clamp(0.0, 256.0) * 65536.0) as i32,
+        b: ((b_row + tri.db_dx * off1).clamp(0.0, 256.0) * 65536.0) as i32,
+    };
+    LightStepper16::new(start, end, (x_end - x_start) as i32)
 }
 
 fn scan_sky(
@@ -982,7 +1093,7 @@ fn scan_sky(
     }
 }
 
-fn scan_solid<const FOG: bool>(
+fn scan_solid<const FOG: bool, const GOURAUD: bool>(
     band: &mut Band<'_>,
     y0: usize,
     y1: usize,
@@ -997,6 +1108,11 @@ fn scan_solid<const FOG: bool>(
         let e1_row = tri.e1_base + tri.dy1 * dy;
         let e2_row = tri.e2_base + tri.dy2 * dy;
         if let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) {
+            let mut light_step = if GOURAUD {
+                make_scanline_light_stepper(tri, dy, x_start, x_end)
+            } else {
+                LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+            };
             let iz_row = tri.iz_base + tri.diz_dy * dy;
             let local_row = (y - band.y0) * band.width;
             let inv_z_slice = &mut band.inv_z[local_row + x_start..=local_row + x_end];
@@ -1004,19 +1120,29 @@ fn scan_solid<const FOG: bool>(
             let mut iz = iz_row + tri.diz_dx * ((x_start - tri.min_x) as f32);
 
             for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
+                let (lr, lg, lb) = if GOURAUD {
+                    light_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
                 if iz > *iz_cell {
                     *iz_cell = iz;
+                    let base = if GOURAUD {
+                        modulate_xrgb8888(solid_packed, lr, lg, lb)
+                    } else {
+                        solid_packed
+                    };
                     *col_cell = if FOG {
                         if iz >= fog.iz_near {
-                            solid_packed
+                            base
                         } else if iz <= fog.iz_far {
                             fog.packed
                         } else {
                             let t256 = ((fog.iz_near - iz) * fog.inv_iz_span) as u32;
-                            lerp_packed(solid_packed, fog.packed, t256.min(256))
+                            lerp_packed(base, fog.packed, t256.min(256))
                         }
                     } else {
-                        solid_packed
+                        base
                     };
                 }
                 iz += tri.diz_dx;
@@ -1025,7 +1151,7 @@ fn scan_solid<const FOG: bool>(
     }
 }
 
-fn scan_textured<const POW2: bool, const FOG: bool>(
+fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
     band: &mut Band<'_>,
     y0: usize,
     y1: usize,
@@ -1044,6 +1170,11 @@ fn scan_textured<const POW2: bool, const FOG: bool>(
         let e1_row = tri.e1_base + tri.dy1 * dy;
         let e2_row = tri.e2_base + tri.dy2 * dy;
         if let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) {
+            let mut light_step = if GOURAUD {
+                make_scanline_light_stepper(tri, dy, x_start, x_end)
+            } else {
+                LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+            };
             let iz_row = tri.iz_base + tri.diz_dy * dy;
             let uz_row = tri.uz_base + tri.duz_dy * dy;
             let vz_row = tri.vz_base + tri.dvz_dy * dy;
@@ -1090,7 +1221,6 @@ fn scan_textured<const POW2: bool, const FOG: bool>(
                     (0.0, 0.0, None)
                 };
 
-                // Pick mipmap level once per 16-pixel span from exact screen-space texel footprint.
                 let (pixels, w_mask, h_mask, w_shift, uv_shift) = if POW2 {
                     let du_dy = (tri.duz_dy - u0 * tri.diz_dy) * z0;
                     let dv_dy = (tri.dvz_dy - v0 * tri.diz_dy) * z0;
@@ -1102,7 +1232,6 @@ fn scan_textured<const POW2: bool, const FOG: bool>(
                     (tex.pixels.as_slice(), 0, 0, 0, 16)
                 };
 
-                // 48.16 fixed-point coordinates in i64: immune to large Doom map UV coordinates.
                 let mut u_fp = (u0 * 65536.0).floor() as i64;
                 let mut v_fp = (v0 * 65536.0).floor() as i64;
                 let du_fp = (du * 65536.0).round() as i64;
@@ -1113,6 +1242,11 @@ fn scan_textured<const POW2: bool, const FOG: bool>(
                 let mut cur_iz = iz;
 
                 for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
+                    let (lr, lg, lb) = if GOURAUD {
+                        light_step.next_rgb()
+                    } else {
+                        (0, 0, 0)
+                    };
                     if cur_iz > *iz_cell {
                         *iz_cell = cur_iz;
                         if FOG && cur_iz <= fog.iz_far {
@@ -1127,7 +1261,11 @@ fn scan_textured<const POW2: bool, const FOG: bool>(
                                 let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
                                 ty * tw + tx
                             };
-                            let lit = scale_packed(pixels[idx], shade256);
+                            let lit = if GOURAUD {
+                                modulate_xrgb8888(pixels[idx], lr, lg, lb)
+                            } else {
+                                scale_packed(pixels[idx], shade256)
+                            };
                             *col_cell = if FOG && cur_iz < fog.iz_near {
                                 let t256 = ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
                                 lerp_packed(lit, fog.packed, t256.min(256))
@@ -1171,6 +1309,15 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 }
 
 #[inline(always)]
+fn vlight_to_f32(rgb: [u8; 3]) -> [f32; 3] {
+    [
+        (rgb[0] as u32 + (rgb[0] as u32 >> 7)) as f32,
+        (rgb[1] as u32 + (rgb[1] as u32 >> 7)) as f32,
+        (rgb[2] as u32 + (rgb[2] as u32 >> 7)) as f32,
+    ]
+}
+
+#[inline(always)]
 fn intersect_near(a: ClipVert, b: ClipVert, near: f32) -> ClipVert {
     let t = (near - a.pos.z) / (b.pos.z - a.pos.z);
     let mut pos = a.pos.lerp(b.pos, t);
@@ -1179,7 +1326,12 @@ fn intersect_near(a: ClipVert, b: ClipVert, near: f32) -> ClipVert {
         a.uv[0] + (b.uv[0] - a.uv[0]) * t,
         a.uv[1] + (b.uv[1] - a.uv[1]) * t,
     ];
-    ClipVert { pos, uv }
+    let rgb = [
+        a.rgb[0] + (b.rgb[0] - a.rgb[0]) * t,
+        a.rgb[1] + (b.rgb[1] - a.rgb[1]) * t,
+        a.rgb[2] + (b.rgb[2] - a.rgb[2]) * t,
+    ];
+    ClipVert { pos, uv, rgb }
 }
 
 /// Clips a view-space triangle against the near plane (z = near), interpolating UVs.
@@ -1197,6 +1349,7 @@ fn clip_near(
     let z = ClipVert {
         pos: Vec3::ZERO,
         uv: [0.0, 0.0],
+        rgb: [0.0; 3],
     };
     let dummy = (z, z, z);
     match inside {
@@ -1280,6 +1433,7 @@ mod tests {
         RenderConfig {
             debug_slivers: false,
             textures_enabled: true,
+            vertex_lighting: false,
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.0,
@@ -1287,6 +1441,40 @@ mod tests {
             light_dir: Vec3::new(0.4, 0.8, 0.3).normalize(),
             sky_tex_id: None,
         }
+    }
+
+    #[test]
+    fn gouraud_multithreaded_matches_singlethreaded_and_produces_gradient() {
+        let mut tris = build_demo_room();
+        let tex = Texture::new(64, 64, vec![0x00FF_FFFF; 64 * 64]);
+        for (idx, t) in tris.iter_mut().enumerate() {
+            t.vlight = [[255, 64, 32], [64, 255, 96], [32, 96, 255]];
+            if idx % 2 == 0 {
+                t.tex_id = 0;
+                t.uv0 = [0.0, 0.0];
+                t.uv1 = [64.0, 0.0];
+                t.uv2 = [64.0, 64.0];
+            }
+        }
+
+        let cam = test_cam();
+        let mut cfg = test_cfg();
+        cfg.vertex_lighting = true;
+
+        let mut fb_st = Framebuffer::new(320, 180);
+        fb_st.num_threads = 1;
+        fb_st.clear(cfg.fog_color);
+        let drawn_st = fb_st.draw_triangles(&tris, std::slice::from_ref(&tex), &cam, &cfg);
+
+        let mut fb_mt = Framebuffer::new(320, 180);
+        fb_mt.num_threads = 4;
+        fb_mt.clear(cfg.fog_color);
+        let drawn_mt = fb_mt.draw_triangles(&tris, std::slice::from_ref(&tex), &cam, &cfg);
+
+        assert!(drawn_st >= MT_TRI_THRESHOLD);
+        assert_eq!(drawn_st, drawn_mt);
+        assert_eq!(fb_st.color, fb_mt.color);
+        assert_eq!(fb_st.inv_z, fb_mt.inv_z);
     }
 
     #[test]

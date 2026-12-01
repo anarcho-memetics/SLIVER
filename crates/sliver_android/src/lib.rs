@@ -82,9 +82,7 @@ impl TouchControls {
                 InputStatus::Handled
             }
             MotionAction::Up | MotionAction::PointerUp => {
-                let id = motion
-                    .pointer_at_index(motion.pointer_index())
-                    .pointer_id();
+                let id = motion.pointer_at_index(motion.pointer_index()).pointer_id();
                 if self.left_stick.is_some_and(|s| s.0 == id) {
                     self.left_stick = None;
                 }

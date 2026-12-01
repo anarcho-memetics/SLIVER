@@ -7,6 +7,7 @@ const WINDOW: usize = 60;
 #[derive(Clone, Copy, Default, Debug)]
 pub struct FrameSample {
     pub phys_ms: f32,
+    pub light_ms: f32,
     pub clear_ms: f32,
     pub rast_ms: f32,
     pub present_ms: f32,
@@ -16,7 +17,7 @@ pub struct FrameSample {
 impl FrameSample {
     #[inline]
     pub fn work_ms(self) -> f32 {
-        self.phys_ms + self.clear_ms + self.rast_ms
+        self.phys_ms + self.light_ms + self.clear_ms + self.rast_ms
     }
 }
 
@@ -24,6 +25,7 @@ impl FrameSample {
 pub struct PerfSummary {
     pub fps: f32,
     pub phys_avg: f32,
+    pub light_avg: f32,
     pub clear_avg: f32,
     pub rast_avg: f32,
     pub present_avg: f32,
@@ -69,6 +71,7 @@ impl PerfMonitor {
         }
         let inv_n = 1.0 / (n as f32);
         let mut phys = 0.0;
+        let mut light = 0.0;
         let mut clear = 0.0;
         let mut rast = 0.0;
         let mut present = 0.0;
@@ -78,6 +81,7 @@ impl PerfMonitor {
 
         for (i, s) in self.samples[..n].iter().enumerate() {
             phys += s.phys_ms;
+            light += s.light_ms;
             clear += s.clear_ms;
             rast += s.rast_ms;
             present += s.present_ms;
@@ -98,10 +102,11 @@ impl PerfMonitor {
                 0.0
             },
             phys_avg: phys * inv_n,
+            light_avg: light * inv_n,
             clear_avg: clear * inv_n,
             rast_avg: rast * inv_n,
             present_avg: present * inv_n,
-            work_avg: (phys + clear + rast) * inv_n,
+            work_avg: (phys + light + clear + rast) * inv_n,
             work_max,
             frame_p95: slice[p95_idx],
             frame_max: slice[n - 1],
@@ -116,11 +121,12 @@ impl PerfMonitor {
         self.last_log = Instant::now();
         let s = self.summary();
         println!(
-            "[PERF] {:4.1} FPS | work {:5.2} ms (max {:5.2}) | phys {:4.2} | clr {:4.2} | rast {:5.2} | pres {:5.2} | dt p95 {:5.2} max {:5.2} | tris {}/{}",
+            "[PERF] {:4.1} FPS | work {:5.2} ms (max {:5.2}) | phys {:4.2} | light {:4.2} | clr {:4.2} | rast {:5.2} | pres {:5.2} | dt p95 {:5.2} max {:5.2} | tris {}/{}",
             s.fps,
             s.work_avg,
             s.work_max,
             s.phys_avg,
+            s.light_avg,
             s.clear_avg,
             s.rast_avg,
             s.present_avg,
@@ -168,7 +174,8 @@ impl PerfMonitor {
         for i in 0..self.filled {
             let s = self.samples[(oldest + i) % WINDOW];
             let h_phys = to_px(s.phys_ms);
-            let h_clear = to_px(s.phys_ms + s.clear_ms);
+            let h_light = to_px(s.phys_ms + s.light_ms);
+            let h_clear = to_px(s.phys_ms + s.light_ms + s.clear_ms);
             let h_work = to_px(s.work_ms());
             let cx = x0 + i * COL_W;
 
@@ -176,13 +183,15 @@ impl PerfMonitor {
                 let py = y0 + GRAPH_H - 1 - dy;
                 let c = if dy < h_phys {
                     0x003E_86BD // phys (blue)
+                } else if dy < h_light {
+                    0x0027_AE60 // dynamic light BFS + vertex eval (green)
                 } else if dy < h_clear {
                     0x00F2_C94C // clear (yellow)
                 } else {
                     0x00EB_5757 // raster (red)
                 };
                 let row = py * fb_w;
-                for dx in 0..COL_W.saturating_sub(1) {
+                for dx in 0..COL_W {
                     color[row + cx + dx] = c;
                 }
             }
@@ -214,6 +223,7 @@ mod tests {
             let spike = if i == 59 { 20.0 } else { 4.0 };
             mon.push(FrameSample {
                 phys_ms: 1.0,
+                light_ms: 0.0,
                 clear_ms: 0.5,
                 rast_ms: spike,
                 present_ms: 8.0,

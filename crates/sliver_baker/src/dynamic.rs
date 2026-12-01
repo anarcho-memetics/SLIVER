@@ -478,7 +478,10 @@ mod tests {
         propagate_flashlight(&graph, &mut occluded, &fl, BfsConfig::default());
 
         // Rule 5A: n1 still gets full frontal light; n2 behind the enemy is darkened
-        assert_eq!(occluded.l_dyn_r[usize::from(n1)], clear.l_dyn_r[usize::from(n1)]);
+        assert_eq!(
+            occluded.l_dyn_r[usize::from(n1)],
+            clear.l_dyn_r[usize::from(n1)]
+        );
         assert!(occluded.l_dyn_r[usize::from(n2)] < clear.l_dyn_r[usize::from(n2)]);
     }
 

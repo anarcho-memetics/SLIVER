@@ -195,7 +195,10 @@ mod tests {
         let white = 0xFF_FF_FF_FF;
         assert_eq!(modulate_xrgb8888(white, 256, 256, 256), white);
         assert_eq!(modulate_abgr8888(white, 256, 256, 256), white);
-        assert_eq!(modulate_rgb_u8([255, 255, 255], 256, 256, 256), [255, 255, 255]);
+        assert_eq!(
+            modulate_rgb_u8([255, 255, 255], 256, 256, 256),
+            [255, 255, 255]
+        );
         assert_eq!(modulate_xrgb8888(white, 0, 0, 0), 0xFF_00_00_00);
     }
 
@@ -253,11 +256,8 @@ mod tests {
 
         for y in 0..=height {
             let span_w = (y * 2).max(1);
-            let mut span = LightStepper16::new(
-                left_edge.current_fp16(),
-                right_edge.current_fp16(),
-                span_w,
-            );
+            let mut span =
+                LightStepper16::new(left_edge.current_fp16(), right_edge.current_fp16(), span_w);
             for _ in 0..=span_w {
                 let (lr, lg, lb) = span.next_rgb();
                 assert!(lr <= MAX_LIGHT_U32 && lg <= MAX_LIGHT_U32 && lb <= MAX_LIGHT_U32);

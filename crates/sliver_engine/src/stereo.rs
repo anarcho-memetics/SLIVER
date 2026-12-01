@@ -283,6 +283,7 @@ mod tests {
             fog_end: 20.0,
             light_dir: Vec3::new(0.0, 0.0, 1.0),
             sky_tex_id: None,
+            vertex_lighting: false,
         }
     }
 

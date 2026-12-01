@@ -126,6 +126,14 @@ fn main() {
             let on = engine.toggle_sbs();
             println!("Cardboard SBS: {}", if on { "ON" } else { "OFF" });
         }
+        if window.is_key_pressed(Key::L, KeyRepeat::No) {
+            let on = engine.toggle_lighting();
+            println!("Gouraud 7A lighting: {}", if on { "ON" } else { "OFF" });
+        }
+        if window.is_key_pressed(Key::F, KeyRepeat::No) {
+            let on = engine.toggle_flashlight();
+            println!("Flashlight: {}", if on { "ON" } else { "OFF" });
+        }
         if window.is_key_pressed(Key::F10, KeyRepeat::No) {
             let mode = engine.cycle_sbs_distortion();
             println!("SBS lens warp: {mode}");

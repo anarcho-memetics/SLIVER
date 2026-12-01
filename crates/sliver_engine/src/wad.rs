@@ -20,6 +20,19 @@ const ML_DONTPEGTOP: u16 = 0x0008;
 const ML_DONTPEGBOTTOM: u16 = 0x0010;
 const SKY_FALLBACK_COLOR: [u8; 3] = [104, 140, 184];
 
+/// Static light source extracted from untouched WAD geometry/things (read-only).
+#[derive(Clone, Copy, Debug)]
+pub struct WadLightHint {
+    pub pos: Vec3,
+    pub dir: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub is_spot: bool,
+    /// Priority lights (e.g. floor lamps, torches) are preserved over generic sector fills.
+    pub priority: bool,
+}
+
 #[derive(Debug)]
 pub struct WadMap {
     pub name: String,
@@ -31,6 +44,10 @@ pub struct WadMap {
     pub spawn_pos: Vec3,
     /// Initial camera yaw (radians) matching Sliver's `fwd = (sin(yaw), 0, -cos(yaw))`.
     pub spawn_yaw: f32,
+    /// Static light candidates derived from lamps, emissive flats, sky, and bright sectors.
+    pub lights: Vec<WadLightHint>,
+    /// Walkable subsector centroids used to seed the `LightGraph`.
+    pub seed_points: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy)]
@@ -861,6 +878,29 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         (min_x - pad, max_y + pad),
     ];
 
+    let mut lights = Vec::new();
+    let mut seed_points = Vec::new();
+
+    // Extract static lamp/torch THINGS before flat fills so they take dedup priority.
+    for t in &things {
+        if let Some((color, intensity, range, h_off)) = thing_light_spec(t.kind) {
+            let fz = find_floor_height(
+                t.x as f64, t.y as f64, &nodes, &ssectors, &segs, &linedefs, &sidedefs, &sectors,
+            );
+            let pos = doom_to_sliver(t.x as f32, t.y as f32, fz + h_off);
+            lights.push(WadLightHint {
+                pos,
+                dir: Vec3::new(0.0, -1.0, 0.0),
+                color,
+                intensity,
+                range,
+                is_spot: false,
+                priority: true,
+            });
+            seed_points.push(pos);
+        }
+    }
+
     let mut ctx = BspBuildCtx {
         verts: &verts,
         linedefs: &linedefs,
@@ -871,7 +911,10 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         sectors: &sectors,
         tex_loader: &mut tex_loader,
         tris: &mut tris,
+        lights: &mut lights,
+        seed_points: &mut seed_points,
     };
+
     if let Some(root_idx) = nodes.len().checked_sub(1) {
         emit_bsp_flats(&mut ctx, root_idx as u16, root_poly);
     } else if !ssectors.is_empty() {
@@ -899,13 +942,19 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         &sectors,
     );
 
+    dedup_wad_lights(&mut lights, 2.6);
+    let spawn_pos = doom_to_sliver(spawn_x, spawn_y, floor_z);
+    seed_points.insert(0, spawn_pos + Vec3::new(0.0, 1.1, 0.0));
+
     Ok(WadMap {
         name: resolved_name,
         tris,
         textures: tex_loader.textures,
         sky_tex_id,
-        spawn_pos: doom_to_sliver(spawn_x, spawn_y, floor_z),
+        spawn_pos,
         spawn_yaw: (90.0 - spawn_angle).to_radians(),
+        lights,
+        seed_points,
     })
 }
 
@@ -977,6 +1026,8 @@ struct BspBuildCtx<'a, 'b> {
     sectors: &'a [Sector],
     tex_loader: &'a mut TexLoader<'b>,
     tris: &'a mut Vec<Tri>,
+    lights: &'a mut Vec<WadLightHint>,
+    seed_points: &'a mut Vec<Vec3>,
 }
 
 fn emit_bsp_flats(ctx: &mut BspBuildCtx<'_, '_>, child: u16, poly: Vec<(f64, f64)>) {
@@ -1082,6 +1133,85 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
     }
     if area2 < 0.0 {
         poly.reverse();
+    }
+
+    let area = area2.abs() * 0.5;
+    let inv_n = 1.0 / (poly.len() as f64);
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for &(px, py) in &poly {
+        cx += px;
+        cy += py;
+    }
+    cx *= inv_n;
+    cy *= inv_n;
+
+    if area > 1024.0 && sec.ceil_h - sec.floor_h >= 48 {
+        ctx.seed_points.push(
+            doom_to_sliver(cx as f32, cy as f32, sec.floor_h as f32) + Vec3::new(0.0, 1.1, 0.0),
+        );
+    }
+
+    if sec.ceil_h > sec.floor_h {
+        let ceil_name = name_str(&sec.ceil_tex);
+        let floor_name = name_str(&sec.floor_tex);
+
+        if ceil_name == "F_SKY1" && area > 2048.0 {
+            let y_sky = (sec.ceil_h as f32 - 12.0).min(sec.floor_h as f32 + 128.0);
+            ctx.lights.push(WadLightHint {
+                pos: doom_to_sliver(cx as f32, cy as f32, y_sky.max(sec.floor_h as f32 + 24.0)),
+                dir: Vec3::new(0.0, -1.0, 0.0),
+                color: [0.84, 0.91, 1.0],
+                intensity: 0.85,
+                range: 14.0,
+                is_spot: false,
+                priority: false,
+            });
+        } else if let Some((col, inten)) = emissive_ceil_spec(ceil_name) {
+            ctx.lights.push(WadLightHint {
+                pos: doom_to_sliver(cx as f32, cy as f32, (sec.ceil_h as f32) - 8.0),
+                dir: Vec3::new(0.0, -1.0, 0.0),
+                color: col,
+                intensity: inten,
+                range: 9.5,
+                is_spot: true,
+                priority: true,
+            });
+        } else if sec.light >= 176 && area > 6144.0 {
+            let t = ((sec.light - 160) as f32 / 95.0).clamp(0.0, 1.0);
+            ctx.lights.push(WadLightHint {
+                pos: doom_to_sliver(cx as f32, cy as f32, (sec.ceil_h as f32) - 10.0),
+                dir: Vec3::new(0.0, -1.0, 0.0),
+                color: [0.95, 0.94, 0.90],
+                intensity: 0.35 + 0.42 * t,
+                range: 9.0,
+                is_spot: false,
+                priority: false,
+            });
+        }
+
+        if area > 1024.0 {
+            if floor_name.starts_with("NUKAGE") || floor_name.starts_with("SLIME0") {
+                ctx.lights.push(WadLightHint {
+                    pos: doom_to_sliver(cx as f32, cy as f32, (sec.floor_h as f32) + 14.0),
+                    dir: Vec3::new(0.0, 1.0, 0.0),
+                    color: [0.24, 1.0, 0.30],
+                    intensity: 0.80,
+                    range: 7.5,
+                    is_spot: false,
+                    priority: false,
+                });
+            } else if floor_name.starts_with("LAVA") || floor_name.starts_with("BLOOD") {
+                ctx.lights.push(WadLightHint {
+                    pos: doom_to_sliver(cx as f32, cy as f32, (sec.floor_h as f32) + 14.0),
+                    dir: Vec3::new(0.0, 1.0, 0.0),
+                    color: [1.0, 0.36, 0.16],
+                    intensity: 0.85,
+                    range: 8.0,
+                    is_spot: false,
+                    priority: false,
+                });
+            }
+        }
     }
 
     let sec_light = sec.light.clamp(0, 255) as u8;
@@ -1379,6 +1509,49 @@ fn shade_surface(kind: SurfaceKind, tex: &[u8; 8], light: i16) -> [u8; 3] {
             .clamp(0.0, 255.0) as u8
     };
     [ch(base[0] + dr), ch(base[1] + dg), ch(base[2] + db)]
+}
+
+fn thing_light_spec(kind: i16) -> Option<([f32; 3], f32, f32, f32)> {
+    match kind {
+        2028 => Some(([1.0, 0.94, 0.80], 0.95, 9.5, 40.0)), // Floor lamp
+        85 | 86 => Some(([0.84, 0.93, 1.0], 0.90, 9.0, 44.0)), // Techno lamps
+        34 | 35 => Some(([1.0, 0.78, 0.45], 0.65, 6.5, 24.0)), // Candles / candelabra
+        44 | 55 => Some(([0.35, 0.65, 1.0], 0.85, 8.5, 42.0)), // Blue torches
+        45 | 56 => Some(([0.35, 1.0, 0.45], 0.85, 8.5, 42.0)), // Green torches
+        46 | 57 => Some(([1.0, 0.40, 0.25], 0.85, 8.5, 42.0)), // Red torches
+        _ => None,
+    }
+}
+
+fn emissive_ceil_spec(name: &str) -> Option<([f32; 3], f32)> {
+    if name.starts_with("TLITE6_") || name == "FLAT2" || name == "FLAT17" {
+        Some(([1.0, 0.95, 0.86], 0.95))
+    } else if matches!(name, "CEIL1_2" | "CEIL1_3" | "CEIL3_4" | "CEIL3_6") {
+        Some(([0.98, 0.94, 0.84], 0.85))
+    } else if name == "GRNLITE1" {
+        Some(([0.52, 1.0, 0.58], 0.90))
+    } else {
+        None
+    }
+}
+
+fn dedup_wad_lights(lights: &mut Vec<WadLightHint>, min_dist: f32) {
+    let min_sq = min_dist * min_dist;
+    let mut kept: Vec<WadLightHint> = Vec::with_capacity(lights.len());
+    // Keep priority lights first, then non-priority fills if far enough from existing lights.
+    for &pass_priority in &[true, false] {
+        for &l in lights.iter().filter(|l| l.priority == pass_priority) {
+            let threshold_sq = if l.priority { min_sq * 0.25 } else { min_sq };
+            let too_close = kept.iter().any(|k| {
+                let d = k.pos - l.pos;
+                d.dot(d) < threshold_sq
+            });
+            if !too_close {
+                kept.push(l);
+            }
+        }
+    }
+    *lights = kept;
 }
 
 #[cfg(test)]
