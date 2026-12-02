@@ -12,6 +12,10 @@ name = "sliver_engine"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "sliver_bake"
+path = "src/bin/sliver_bake.rs"
+
 [dependencies]
 sliver_math = { path = "../sliver_math" }
 sliver_baker = { path = "../sliver_baker" }

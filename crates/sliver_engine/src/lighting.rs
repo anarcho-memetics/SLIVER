@@ -142,6 +142,58 @@ impl SceneLighting {
         (render_tris, state)
     }
 
+    /// Read-only access to baked per-triangle vertex payloads for `.slvg` export.
+    pub fn baked_tris(&self) -> &[[BakedVertex; 3]] {
+        &self.baked_tris
+    }
+
+    /// Restores a baked `SceneLighting` loaded from `.slvg` without running `bake()`.
+    /// Recomputes `static_u8`, updates `render_tris[i].vlight`, and rebuilds the raycast BVH.
+    pub fn from_baked(
+        render_tris: &mut [Tri],
+        graph: LightGraph,
+        baked_tris: Vec<[BakedVertex; 3]>,
+    ) -> Result<Self, &'static str> {
+        graph.validate()?;
+        if baked_tris.len() != render_tris.len() {
+            return Err("baked_tris length does not match render_tris");
+        }
+        let bvh = build_bvh_from_tris(render_tris);
+        let dyn_layer = DynamicLayer::new(graph.num_nodes());
+        let mut static_u8 = Vec::with_capacity(render_tris.len());
+
+        for (tri, baked) in render_tris.iter_mut().zip(&baked_tris) {
+            let s_rgb = [
+                evaluate_vertex_rgb_u8(&baked[0], &dyn_layer, SOFT_THRESHOLD, CONTACT_ALPHA),
+                evaluate_vertex_rgb_u8(&baked[1], &dyn_layer, SOFT_THRESHOLD, CONTACT_ALPHA),
+                evaluate_vertex_rgb_u8(&baked[2], &dyn_layer, SOFT_THRESHOLD, CONTACT_ALPHA),
+            ];
+            tri.vlight = s_rgb;
+            static_u8.push(s_rgb);
+        }
+
+        let vis_cache = vec![VIS_UNSEEN; render_tris.len() * 3];
+        let dirty_flags = vec![0u8; render_tris.len()];
+        Ok(Self {
+            graph,
+            dyn_layer,
+            bvh,
+            baked_tris,
+            static_u8,
+            vis_cache,
+            cand_tris: Vec::with_capacity(2048),
+            dirty_tris: Vec::with_capacity(2048),
+            dirty_flags,
+            flashlight_profile: default_flashlight_profile(),
+            bfs_config: BfsConfig::default(),
+            player_anchor: 0,
+            anchor_valid: false,
+            flashlight_on: true,
+            last_visited_nodes: 0,
+            static_synced: true,
+        })
+    }
+
     /// Runs once per frame BEFORE `BandPool` / SBS dispatch (zero heap allocations).
     /// Returns the number of graph nodes visited by the BFS pass.
     pub fn update_frame(

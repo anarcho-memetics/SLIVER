@@ -11,3 +11,4 @@ pub mod raycast;
 pub mod seeder;
 pub mod subdivide;
 pub mod weights;
+pub mod slvg;

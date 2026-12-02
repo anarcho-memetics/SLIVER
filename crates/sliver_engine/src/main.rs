@@ -41,19 +41,37 @@ fn main() {
         }
     }
 
+    let t_start = Instant::now();
     let arg_path = pos_args.first().cloned();
     let arg_map = pos_args.get(1).cloned();
-    let world = match arg_path {
+    let mut engine = match arg_path {
+        Some(ref p) if p.to_ascii_lowercase().ends_with(".slvg") => {
+            match Engine::from_slvg_file(W, H, Path::new(p)) {
+                Ok(eng) => {
+                    println!(
+                        "Loaded {p} in {:.1} ms",
+                        t_start.elapsed().as_secs_f32() * 1000.0
+                    );
+                    eng
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return;
+                }
+            }
+        }
         Some(ref p) if p.to_ascii_lowercase().ends_with(".wad") => {
             match World::from_wad_file(Path::new(p), arg_map.as_deref()) {
                 Ok(w) => {
+                    let name = w.name.clone();
+                    let raw_tris = w.tris.len();
+                    let tex_count = w.textures.len();
+                    let eng = Engine::new(W, H, w);
                     println!(
-                        "Loaded {p} ({}): {} triangles, {} textures",
-                        w.name,
-                        w.tris.len(),
-                        w.textures.len()
+                        "Baked {p} ({name}): {raw_tris} raw tris, {tex_count} textures in {:.1} ms",
+                        t_start.elapsed().as_secs_f32() * 1000.0
                     );
-                    w
+                    eng
                 }
                 Err(e) => {
                     eprintln!("{e}");
@@ -63,18 +81,29 @@ fn main() {
         }
         Some(ref p) => match World::from_obj_file(Path::new(p)) {
             Ok(w) => {
-                println!("Loaded {p}: {} triangles", w.tris.len());
-                w
+                let raw_tris = w.tris.len();
+                let eng = Engine::new(W, H, w);
+                println!(
+                    "Loaded {p}: {raw_tris} triangles in {:.1} ms",
+                    t_start.elapsed().as_secs_f32() * 1000.0
+                );
+                eng
             }
             Err(e) => {
                 eprintln!("{e}");
                 return;
             }
         },
-        None => World::demo_room(),
+        None => {
+            let eng = Engine::new(W, H, World::demo_room());
+            println!(
+                "Baked demo_room in {:.1} ms",
+                t_start.elapsed().as_secs_f32() * 1000.0
+            );
+            eng
+        }
     };
 
-    let mut engine = Engine::new(W, H, world);
     engine.stereo.enabled = start_sbs;
 
     let mut window = open_window(scale_2x);
