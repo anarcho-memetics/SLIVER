@@ -3,8 +3,8 @@
 use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
 use crate::wad::WadLightHint;
 use sliver_baker::direct::{
-    BakeConfig, BakedVertex, StaticLight, VertexInput, bake_graph_static, bake_vertices_parallel,
-};
+    BakeConfig, BakedVertex, StaticLight, SunLight, VertexInput, bake_graph_static_with_sky,
+    bake_vertices_parallel,};
 use sliver_baker::dynamic::{
     BfsConfig, Flashlight, ProjectileLight, evaluate_vertex_rgb_u8, propagate_flashlight,
     propagate_projectile,
@@ -19,7 +19,7 @@ use sliver_math::Vec3;
 const SOFT_THRESHOLD: f32 = 0.85;
 const CONTACT_ALPHA: f32 = 0.45;
 const VIS_UNSEEN: f32 = -1.0;
-const VIS_SMOOTH_ALPHA: f32 = 0.14;
+const VIS_SMOOTH_ALPHA: f32 = 0.60;
 
 /// Runtime omnidirectional dynamic light (torches, flares, projectiles, explosions).
 #[derive(Debug, Clone, Copy)]
@@ -87,22 +87,22 @@ impl SceneLighting {
         let mut render_tris = subdivide_world_tris(raw_tris, max_edge_len, 4);
         let bvh = build_bvh_from_tris(&render_tris);
 
-        let mut verts = Vec::with_capacity(render_tris.len() * 3);
+        let mut seed_verts = Vec::with_capacity(render_tris.len() * 3);
+        let mut bake_verts = Vec::with_capacity(render_tris.len() * 3);
         for tri in &render_tris {
             let n = tri.normal();
             let nv = [n.x, n.y, n.z];
-            verts.push(VertexInput {
-                pos: [tri.p0.x, tri.p0.y, tri.p0.z],
-                normal: nv,
-            });
-            verts.push(VertexInput {
-                pos: [tri.p1.x, tri.p1.y, tri.p1.z],
-                normal: nv,
-            });
-            verts.push(VertexInput {
-                pos: [tri.p2.x, tri.p2.y, tri.p2.z],
-                normal: nv,
-            });
+            let centroid = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
+            for p in [tri.p0, tri.p1, tri.p2] {
+                seed_verts.push(VertexInput {
+                    pos: [p.x, p.y, p.z],
+                    normal: nv,
+                });
+                bake_verts.push(VertexInput {
+                    pos: inset_sample_pos(p, centroid),
+                   normal: nv,
+                });
+            }
         }
 
         let seed_cfg = SeedConfig {
@@ -111,33 +111,58 @@ impl SceneLighting {
             max_patch_passes: 2,
             ..SeedConfig::default()
         };
-        let mut graph = seed_light_graph(&bvh, &verts, priority_seeds, seed_cfg);
+        let mut graph = seed_light_graph(&bvh, &seed_verts, priority_seeds, seed_cfg);
         let tints = estimate_node_tints(&graph, &render_tris, textures);
 
-        let bake_cfg = BakeConfig::default();
-        let indirect = bake_graph_static(&mut graph, &bvh, lights, &tints, bake_cfg);
-        let baked_flat =
-            bake_vertices_parallel(&graph, &indirect, &bvh, lights, &verts, bake_cfg.ray_bias);
-
-        let dyn_layer = DynamicLayer::new(graph.num_nodes());
-        let mut baked_tris = Vec::with_capacity(render_tris.len());
-        let mut static_u8 = Vec::with_capacity(render_tris.len());
-
-        for (tri_idx, tri) in render_tris.iter_mut().enumerate() {
+        let sky_bvh = build_sky_bvh_from_tris(&render_tris);
+        let bake_cfg = BakeConfig {
+            sun: sky_bvh.as_ref().map(|_| SunLight::default_outdoor()),
+            ..BakeConfig::default()
+        };
+        let indirect = bake_graph_static_with_sky(
+            &mut graph,
+            &bvh,
+            sky_bvh.as_ref(),
+            lights,
+            &tints,
+            bake_cfg,
+        );
+        let mut baked_flat = bake_vertices_parallel(
+            &graph,
+            &indirect,
+            &bvh,
+            sky_bvh.as_ref(),
+            lights,
+            &bake_verts,
+            bake_cfg,
+        );
+        for (tri_idx, tri) in render_tris.iter().enumerate() {
             let floor = if is_wad {
                 ambient_floor + 0.10 * (tri.light as f32 / 255.0)
             } else {
                 ambient_floor
             };
             let base = tri_idx * 3;
-            let mut b0 = baked_flat[base];
-            let mut b1 = baked_flat[base + 1];
-            let mut b2 = baked_flat[base + 2];
-            for b in [&mut b0, &mut b1, &mut b2] {
+            for b in &mut baked_flat[base..base + 3] {
                 b.static_rgb[0] += floor;
                 b.static_rgb[1] += floor;
                 b.static_rgb[2] += floor;
             }
+        }
+        weld_coplanar_baked_lighting(&render_tris, &bake_verts, &bvh, &mut baked_flat);
+        smooth_coplanar_baked_lighting(&render_tris, &mut baked_flat);
+        weld_coplanar_baked_lighting(&render_tris, &bake_verts, &bvh, &mut baked_flat);
+        snap_tjunction_baked_lighting(&render_tris, &bake_verts, &bvh, &mut baked_flat);
+
+        let dyn_layer = DynamicLayer::new(graph.num_nodes());
+        let mut baked_tris = Vec::with_capacity(render_tris.len());
+        let mut static_u8 = Vec::with_capacity(render_tris.len());
+
+        for (tri_idx, tri) in render_tris.iter_mut().enumerate() {
+            let base = tri_idx * 3;
+            let b0 = baked_flat[base];
+            let b1 = baked_flat[base + 1];
+            let b2 = baked_flat[base + 2];
             let s_rgb = [
                 evaluate_vertex_rgb_u8(&b0, &dyn_layer, SOFT_THRESHOLD, CONTACT_ALPHA),
                 evaluate_vertex_rgb_u8(&b1, &dyn_layer, SOFT_THRESHOLD, CONTACT_ALPHA),
@@ -287,7 +312,7 @@ impl SceneLighting {
                 cos_inner: -1.0,
                 cos_search: 95.0f32.to_radians().cos(),
                 color: prof.color,
-                intensity: 0.08,
+                intensity: 0.0,
             };
             let fl = Flashlight {
                 origin: [cam_pos.x, cam_pos.y, cam_pos.z],
@@ -299,36 +324,64 @@ impl SceneLighting {
         }
 
         if has_active_points {
+            let bounce_cfg = BfsConfig {
+                max_depth: 0,
+                ..self.bfs_config
+            };
             for pl in &mut self.point_lights {
                 if pl.range <= 0.0 || pl.intensity <= 1e-4 {
                     continue;
                 }
-                let anchor = find_visible_anchor(&self.graph, &self.bvh, pl.pos, pl.anchor_hint);
+                let Some(anchor) =
+                    find_visible_anchor_opt(&self.graph, &self.bvh, pl.pos, pl.anchor_hint)
+                else {
+                    pl.anchor_hint = None;
+                    continue;
+                };
                 pl.anchor_hint = Some(anchor);
                 let proj = ProjectileLight {
                     origin: [pl.pos.x, pl.pos.y, pl.pos.z],
                     anchor_node: anchor,
                     range: pl.range,
                     color: pl.color,
-                    intensity: pl.intensity,
+                    intensity: 0.0,
                 };
                 visited +=
-                    propagate_projectile(&self.graph, &mut self.dyn_layer, &proj, self.bfs_config);
+                    propagate_projectile(&self.graph, &mut self.dyn_layer, &proj, bounce_cfg);
             }
         }
 
         self.last_visited_nodes = visited;
         self.static_synced = false;
 
-        const INV_DYN_SCALE: f32 = 1.0 / sliver_baker::graph::DYN_LIGHT_SCALE;
         let range_sq = prof.range * prof.range;
         let inv_range_span = 1.0 / (1.0 - prof.f_range).max(1e-4);
         let cam_orig = [cam_pos.x, cam_pos.y, cam_pos.z];
         let max_tri_r2 = (prof.range + 3.0) * (prof.range + 3.0);
+
+        // Precompute up to 3 collision-safe flashlight lens origins for soft shadow penumbras.
+        let mut lens_origins = [cam_orig; 3];
+        let mut lens_count = 1usize;
+        if self.flashlight_on {
+            let raw_right = cam_fwd.cross(Vec3::new(0.0, 1.0, 0.0));
+            let r_len = raw_right.len();
+            let cam_right = if r_len > 1e-4 {
+                raw_right * (1.0 / r_len)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            };
+            for sign in [-0.10f32, 0.10f32] {
+                let p = cam_pos + cam_right * sign;
+                let cand = [p.x, p.y, p.z];
+                if self.bvh.has_line_of_sight(cam_orig, cand) {
+                    lens_origins[lens_count] = cand;
+                    lens_count += 1;
+                }
+            }
+        }
         self.cand_tris.clear();
         if self.flashlight_on {
-            // Covers both the spotlight cutoff (`range + 3m`) and the BFS bounce carrier (`range + 2m`).
-            world_bvh.query_sphere(cam_pos, prof.range + 6.0, &mut self.scratch_cands);
+            world_bvh.query_sphere(cam_pos, prof.range + 2.5, &mut self.scratch_cands);
             for &idx in &self.scratch_cands {
                 let i = idx as usize;
                 if (self.dirty_flags[i] & 2) == 0 {
@@ -342,8 +395,7 @@ impl SceneLighting {
                 if pl.range <= 0.0 || pl.intensity <= 1e-4 {
                     continue;
                 }
-                // +6.0 m covers adaptive node influence radius (~1.15 * max_edge_dist) at BFS frontier.
-                world_bvh.query_sphere(pl.pos, pl.range + 6.0, &mut self.scratch_cands);
+                world_bvh.query_sphere(pl.pos, pl.range + 2.5, &mut self.scratch_cands);
                 for &idx in &self.scratch_cands {
                     let i = idx as usize;
                     if (self.dirty_flags[i] & 2) == 0 {
@@ -388,14 +440,19 @@ impl SceneLighting {
             let any_active = active[0] || active[1] || active[2];
             let v_base = tri_idx * 3;
 
-            let cx = (tri.p0.x + tri.p1.x + tri.p2.x) * (1.0 / 3.0) - cam_pos.x;
-            let cy = (tri.p0.y + tri.p1.y + tri.p2.y) * (1.0 / 3.0) - cam_pos.y;
-            let cz = (tri.p0.z + tri.p1.z + tri.p2.z) * (1.0 / 3.0) - cam_pos.z;
+            let tri_centroid = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
+            let n = tri.normal();
+            let cx = tri_centroid.x - cam_pos.x;
+            let cy = tri_centroid.y - cam_pos.y;
+            let cz = tri_centroid.z - cam_pos.z;
             let c_d2 = cx * cx + cy * cy + cz * cz;
             let c_fwd = cx * cam_fwd.x + cy * cam_fwd.y + cz * cam_fwd.z;
 
-            let mut can_spot = self.flashlight_on && c_d2 <= max_tri_r2 && c_fwd > -3.0;
-            if can_spot && c_d2 > 25.0 {
+            let mut can_spot = self.flashlight_on
+                && c_d2 <= max_tri_r2
+                && c_fwd > -3.0
+                && -(n.x * cx + n.y * cy + n.z * cz) > 0.0;
+            if can_spot && c_d2 > 16.0 {
                 let qx = cx + cam_fwd.x * 1.5;
                 let qy = cy + cam_fwd.y * 1.5;
                 let qz = cz + cam_fwd.z * 1.5;
@@ -406,7 +463,18 @@ impl SceneLighting {
                     can_spot = false;
                 }
             }
-            if !any_active && !can_spot {
+
+            let can_point = has_active_points
+                && self.point_lights.iter().any(|pl| {
+                    if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+                        return false;
+                    }
+                    let d = tri_centroid - pl.pos;
+                    let max_r = pl.range + 3.0;
+                    d.dot(d) <= max_r * max_r && n.dot(pl.pos - tri.p0) > 0.0
+                });
+
+            if !any_active && !can_spot && !can_point {
                 if was_dirty {
                     tri.vlight = s_rgb;
                     for v in &mut self.vis_cache[v_base..v_base + 3] {
@@ -417,31 +485,24 @@ impl SceneLighting {
                 }
                 continue;
             }
-            let n = tri.normal();
-            if can_spot && -(n.x * cx + n.y * cy + n.z * cz) <= 0.0 {
-                can_spot = false;
-            }
-            if !any_active && !can_spot {
-                tri.vlight = s_rgb;
-                for v in &mut self.vis_cache[v_base..v_base + 3] {
-                    if *v >= 0.0 {
-                        *v = VIS_UNSEEN;
-                    }
-                }
-                continue;
-            }
 
             let mut any_in_beam = false;
+            let mut any_direct_point = false;
             let verts_pos = [tri.p0, tri.p1, tri.p2];
             for k in 0..3 {
                 let bv = &baked[k];
                 let v_idx = v_base + k;
                 let mut spot = 0.0f32;
                 let mut in_beam = false;
+                let vp = verts_pos[k];
+                let sample_pos = [
+                    vp.x + n.x * 0.02,
+                    vp.y + n.y * 0.02,
+                    vp.z + n.z * 0.02,
+                ];
 
                 if can_spot {
                     // Continuous per-vertex spotlight from exact camera pose.
-                    let vp = verts_pos[k];
                     let dx = vp.x - cam_pos.x;
                     let dy = vp.y - cam_pos.y;
                     let dz = vp.z - cam_pos.z;
@@ -473,43 +534,28 @@ impl SceneLighting {
                                 let facing = ndl.min(1.0).sqrt();
                                 let front_fade = ((fwd_dist + 0.25) / 0.5).clamp(0.0, 1.0);
                                 let raw_spot = prof.intensity * atten * cone * facing * front_fade;
-                                if raw_spot > 0.015 {
+                                if raw_spot > 0.002 {
                                     in_beam = true;
                                     any_in_beam = true;
-                                    let mut target_vis = 0.0f32;
-                                    if !has_active_points && active[k] {
-                                        let mut dyn_max = 0.0f32;
-                                        let count = bv.binding.len();
-                                        for j in 0..count {
-                                            let idx = usize::from(bv.binding.nodes[j]);
-                                            let w = bv.binding.weights[j];
-                                            let r = f32::from(self.dyn_layer.l_dyn_r[idx])
-                                                * INV_DYN_SCALE;
-                                            let g = f32::from(self.dyn_layer.l_dyn_g[idx])
-                                                * INV_DYN_SCALE;
-                                            let b = f32::from(self.dyn_layer.l_dyn_b[idx])
-                                                * INV_DYN_SCALE;
-                                            dyn_max += r.max(g).max(b) * w;
-                                        }
-                                        let vis_t = (dyn_max / 0.0025).clamp(0.0, 1.0);
-                                        target_vis = vis_t * vis_t * (3.0 - 2.0 * vis_t);
-                                    }
-                                    if target_vis < 0.90 {
-                                        let tx = dx + n.x * 0.04;
-                                        let ty = dy + n.y * 0.04;
-                                        let tz = dz + n.z * 0.04;
+                                    let mut hits = 0u32;
+                                    for &orig in &lens_origins[..lens_count] {
+                                        let tx = sample_pos[0] - orig[0];
+                                        let ty = sample_pos[1] - orig[1];
+                                        let tz = sample_pos[2] - orig[2];
                                         let td2 = tx * tx + ty * ty + tz * tz;
-                                        if td2 <= 0.0484 {
-                                            target_vis = 1.0;
+                                        if td2 <= 1e-4 {
+                                            hits += 1;
                                         } else {
                                             let td = td2.sqrt();
                                             let inv_td = 1.0 / td;
                                             let rdir = [tx * inv_td, ty * inv_td, tz * inv_td];
-                                            if !self.bvh.any_hit(cam_orig, rdir, 0.02, td - 0.18) {
-                                                target_vis = 1.0;
+                                            let t_max = (td - 0.01).max(1e-4);
+                                            if !self.bvh.any_hit(orig, rdir, 1e-4, t_max) {
+                                                hits += 1;
                                             }
                                         }
                                     }
+                                    let target_vis = hits as f32 / lens_count as f32;
                                     let prev = self.vis_cache[v_idx];
                                     let vis = if prev < 0.0 {
                                         target_vis
@@ -532,11 +578,60 @@ impl SceneLighting {
                     self.vis_cache[v_idx] = VIS_UNSEEN;
                 }
 
-                if active[k] || spot > 0.0 {
+                let mut pt_rgb = [0.0f32; 3];
+                if can_point {
+                    for pl in &self.point_lights {
+                        if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+                            continue;
+                        }
+                        let lx = pl.pos.x - vp.x;
+                        let ly = pl.pos.y - vp.y;
+                        let lz = pl.pos.z - vp.z;
+                        let d2 = lx * lx + ly * ly + lz * lz;
+                        let pl_range_sq = pl.range * pl.range;
+                        if d2 >= pl_range_sq {
+                            continue;
+                        }
+                        let (ndl, d) = if d2 > 1e-8 {
+                            let d = d2.sqrt();
+                            ((n.x * lx + n.y * ly + n.z * lz) / d, d)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        if ndl <= 0.0 {
+                            continue;
+                        }
+                        let lin = (1.0 - d / pl.range).clamp(0.0, 1.0);
+                        let strength = pl.intensity * (lin * lin) * ndl;
+                        if strength <= 1e-3 {
+                            continue;
+                        }
+                        let sx = sample_pos[0] - pl.pos.x;
+                        let sy = sample_pos[1] - pl.pos.y;
+                        let sz = sample_pos[2] - pl.pos.z;
+                        let sd2 = sx * sx + sy * sy + sz * sz;
+                        let visible = sd2 <= 1e-4 || {
+                            let sd = sd2.sqrt();
+                            let inv_sd = 1.0 / sd;
+                            let rdir = [sx * inv_sd, sy * inv_sd, sz * inv_sd];
+                            let t_max = (sd - 0.01).max(1e-4);
+                            !self.bvh.any_hit([pl.pos.x, pl.pos.y, pl.pos.z], rdir, 1e-4, t_max)
+                        };
+                        if visible {
+                            pt_rgb[0] += pl.color[0] * strength;
+                            pt_rgb[1] += pl.color[1] * strength;
+                            pt_rgb[2] += pl.color[2] * strength;
+                            any_direct_point = true;
+                        }
+                    }
+                }
+
+                let has_pt = pt_rgb[0] > 0.0 || pt_rgb[1] > 0.0 || pt_rgb[2] > 0.0;
+                if active[k] || spot > 0.0 || has_pt {
                     let mut eval_bv = *bv;
-                    eval_bv.static_rgb[0] += prof.color[0] * spot;
-                    eval_bv.static_rgb[1] += prof.color[1] * spot;
-                    eval_bv.static_rgb[2] += prof.color[2] * spot;
+                    eval_bv.static_rgb[0] += prof.color[0] * spot + pt_rgb[0];
+                    eval_bv.static_rgb[1] += prof.color[1] * spot + pt_rgb[1];
+                    eval_bv.static_rgb[2] += prof.color[2] * spot + pt_rgb[2];
                     tri.vlight[k] = evaluate_vertex_rgb_u8(
                         &eval_bv,
                         &self.dyn_layer,
@@ -548,7 +643,7 @@ impl SceneLighting {
                 }
             }
 
-            if any_active || any_in_beam {
+            if any_active || any_in_beam || any_direct_point {
                 self.dirty_flags[tri_idx] = 1;
                 self.dirty_tris.push(idx_u32);
             }
@@ -767,16 +862,303 @@ fn subdivide_world_tris(tris: &[Tri], max_edge_len: f32, max_passes: usize) -> V
 }
 
 fn build_bvh_from_tris(tris: &[Tri]) -> Bvh {
-    let bvh_tris: Vec<Triangle> = tris
-        .iter()
-        .filter(|t| t.tex_id != SKY_TEX)
-        .map(|t| Triangle {
-            v0: [t.p0.x, t.p0.y, t.p0.z],
-            v1: [t.p1.x, t.p1.y, t.p1.z],
-            v2: [t.p2.x, t.p2.y, t.p2.z],
-        })
-        .collect();
+    let mut bvh_tris = Vec::with_capacity(tris.len());
+    for t in tris {
+        if t.tex_id == SKY_TEX {
+            continue;
+        }
+        let area2 = (t.p1 - t.p0).cross(t.p2 - t.p0).len();
+        if area2 > 1e-6 {
+            bvh_tris.push(Triangle::new(
+                [t.p0.x, t.p0.y, t.p0.z],
+                [t.p1.x, t.p1.y, t.p1.z],
+                [t.p2.x, t.p2.y, t.p2.z],
+            ));
+        }
+    }
     Bvh::build(bvh_tris)
+}
+
+/// Pulls a vertex sample position slightly toward its triangle centroid so floor/wall seam
+/// vertices stay strictly inside their own room/sector during shadow and binding raycasts.
+#[inline]
+fn inset_sample_pos(v: Vec3, centroid: Vec3) -> [f32; 3] {
+    let to_c = centroid - v;
+    let dist = to_c.len();
+    if dist <= 1e-5 {
+        return [v.x, v.y, v.z];
+    }
+    let shift = 0.035f32.min(dist * 0.35);
+    let p = v + to_c * (shift / dist);
+    [p.x, p.y, p.z]
+}
+
+const COPLANAR_LOS_LIFT: f32 = 0.03;
+
+/// Averages `static_rgb` across coplanar triangles sharing the same world vertex when their
+/// inset sample points have clear line of sight, removing diagonal Gouraud seams without leaks.
+fn weld_coplanar_baked_lighting(
+    render_tris: &[Tri],
+    bake_verts: &[VertexInput],
+    bvh: &Bvh,
+    baked_flat: &mut [BakedVertex],
+) {
+    use std::collections::HashMap;
+
+    let mut groups: HashMap<([i32; 3], [i32; 3]), Vec<usize>> =
+        HashMap::with_capacity(baked_flat.len() / 2);
+
+    for (tri_idx, tri) in render_tris.iter().enumerate() {
+        if tri.tex_id == SKY_TEX {
+            continue;
+        }
+        let n = tri.normal();
+        let nk = [
+            (n.x * 100.0).round() as i32,
+            (n.y * 100.0).round() as i32,
+            (n.z * 100.0).round() as i32,
+        ];
+        let base = tri_idx * 3;
+        for (k, p) in [tri.p0, tri.p1, tri.p2].into_iter().enumerate() {
+            let pk = [
+                (p.x * 1000.0).round() as i32,
+                (p.y * 1000.0).round() as i32,
+                (p.z * 1000.0).round() as i32,
+            ];
+            groups.entry((pk, nk)).or_default().push(base + k);
+        }
+    }
+
+    let orig_rgb: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
+
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let lifted: Vec<[f32; 3]> = indices
+            .iter()
+            .map(|&idx| {
+                let v = bake_verts[idx];
+                [
+                    v.pos[0] + v.normal[0] * COPLANAR_LOS_LIFT,
+                    v.pos[1] + v.normal[1] * COPLANAR_LOS_LIFT,
+                    v.pos[2] + v.normal[2] * COPLANAR_LOS_LIFT,
+                ]
+            })
+            .collect();
+
+        for (a_i, &idx_a) in indices.iter().enumerate() {
+            let mut sum = orig_rgb[idx_a];
+            let mut count = 1u32;
+            let pa = lifted[a_i];
+            for (b_i, &idx_b) in indices.iter().enumerate() {
+                if a_i == b_i {
+                    continue;
+                }
+                if bvh.has_line_of_sight(pa, lifted[b_i]) {
+                    let c = orig_rgb[idx_b];
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                    count += 1;
+                }
+            }
+            if count > 1 {
+                let inv = 1.0 / (count as f32);
+                baked_flat[idx_a].static_rgb = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            }
+        }
+    }
+}
+
+/// One gentle relaxation pass inside each triangle before re-welding coplanar vertices,
+/// rounding off sharp Gouraud Mach-band creases on coarse floor and wall triangles.
+fn smooth_coplanar_baked_lighting(render_tris: &[Tri], baked_flat: &mut [BakedVertex]) {
+    const ALPHA: f32 = 0.28;
+    let orig: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
+    for (tri_idx, tri) in render_tris.iter().enumerate() {
+        if tri.tex_id == SKY_TEX {
+            continue;
+        }
+        let base = tri_idx * 3;
+        let c = [orig[base], orig[base + 1], orig[base + 2]];
+        for k in 0..3 {
+            let a = c[(k + 1) % 3];
+            let b = c[(k + 2) % 3];
+            let avg = [
+                (a[0] + b[0]) * 0.5,
+                (a[1] + b[1]) * 0.5,
+                (a[2] + b[2]) * 0.5,
+            ];
+            let dst = &mut baked_flat[base + k].static_rgb;
+            dst[0] = c[k][0] * (1.0 - ALPHA) + avg[0] * ALPHA;
+            dst[1] = c[k][1] * (1.0 - ALPHA) + avg[1] * ALPHA;
+            dst[2] = c[k][2] * (1.0 - ALPHA) + avg[2] * ALPHA;
+        }
+    }
+}
+
+/// Matches T-junction vertices lying on the interior of a coplanar neighbor edge to that edge's
+/// linear Gouraud interpolation, removing straight floor/wall seams across BSP/subdiv splits.
+fn snap_tjunction_baked_lighting(
+    render_tris: &[Tri],
+    bake_verts: &[VertexInput],
+    bvh: &Bvh,
+    baked_flat: &mut [BakedVertex],
+) {
+    use std::collections::HashMap;
+
+    struct PlaneVert {
+        idx: usize,
+        pos: Vec3,
+        lifted: [f32; 3],
+    }
+
+    const CELL_INV: f32 = 0.5;
+    const EDGE_TOL_SQ: f32 = 0.015 * 0.015;
+    const PAD: f32 = 0.02;
+
+    let mut planes: HashMap<([i32; 3], i32), Vec<usize>> = HashMap::new();
+    for (tri_idx, tri) in render_tris.iter().enumerate() {
+        if tri.tex_id == SKY_TEX {
+            continue;
+        }
+        let n = tri.normal();
+        let nk = [
+            (n.x * 100.0).round() as i32,
+            (n.y * 100.0).round() as i32,
+            (n.z * 100.0).round() as i32,
+        ];
+        let dk = (n.dot(tri.p0) * 100.0).round() as i32;
+        planes.entry((nk, dk)).or_default().push(tri_idx);
+    }
+
+    let mut cell_map: HashMap<[i32; 3], Vec<PlaneVert>> = HashMap::new();
+
+    for _ in 0..2 {
+        let snapshot: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
+        let mut accum = vec![[0.0f32; 3]; baked_flat.len()];
+        let mut counts = vec![0u32; baked_flat.len()];
+
+        for tri_indices in planes.values() {
+            if tri_indices.len() < 2 {
+                continue;
+            }
+            cell_map.clear();
+            for &tri_idx in tri_indices {
+                let tri = &render_tris[tri_idx];
+                let base = tri_idx * 3;
+                for (k, pos) in [tri.p0, tri.p1, tri.p2].into_iter().enumerate() {
+                    let idx = base + k;
+                    let bv = bake_verts[idx];
+                    let lifted = [
+                        bv.pos[0] + bv.normal[0] * COPLANAR_LOS_LIFT,
+                        bv.pos[1] + bv.normal[1] * COPLANAR_LOS_LIFT,
+                        bv.pos[2] + bv.normal[2] * COPLANAR_LOS_LIFT,
+                    ];
+                    let cell = [
+                        (pos.x * CELL_INV).floor() as i32,
+                        (pos.y * CELL_INV).floor() as i32,
+                        (pos.z * CELL_INV).floor() as i32,
+                    ];
+                    cell_map
+                        .entry(cell)
+                        .or_default()
+                        .push(PlaneVert { idx, pos, lifted });
+                }
+            }
+
+            for &tri_idx in tri_indices {
+                let tri = &render_tris[tri_idx];
+                let n = tri.normal();
+                let centroid = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
+                let base = tri_idx * 3;
+                let pts = [tri.p0, tri.p1, tri.p2];
+
+                for (e0, e1) in [(0usize, 1usize), (1, 2), (2, 0)] {
+                    let pa = pts[e0];
+                    let pb = pts[e1];
+                    let ab = pb - pa;
+                    let len2 = ab.dot(ab);
+                    if len2 < 1e-4 {
+                        continue;
+                    }
+                    let rgb_a = snapshot[base + e0];
+                    let rgb_b = snapshot[base + e1];
+
+                    let min_x = ((pa.x.min(pb.x) - PAD) * CELL_INV).floor() as i32;
+                    let max_x = ((pa.x.max(pb.x) + PAD) * CELL_INV).floor() as i32;
+                    let min_y = ((pa.y.min(pb.y) - PAD) * CELL_INV).floor() as i32;
+                    let max_y = ((pa.y.max(pb.y) + PAD) * CELL_INV).floor() as i32;
+                    let min_z = ((pa.z.min(pb.z) - PAD) * CELL_INV).floor() as i32;
+                    let max_z = ((pa.z.max(pb.z) + PAD) * CELL_INV).floor() as i32;
+
+                    for cx in min_x..=max_x {
+                        for cy in min_y..=max_y {
+                            for cz in min_z..=max_z {
+                                let Some(verts) = cell_map.get(&[cx, cy, cz]) else {
+                                    continue;
+                                };
+                                for v in verts {
+                                    if (base..base + 3).contains(&v.idx) {
+                                        continue;
+                                    }
+                                    let t = (v.pos - pa).dot(ab) / len2;
+                                    if !(0.02..=0.98).contains(&t) {
+                                        continue;
+                                    }
+                                    let proj = pa + ab * t;
+                                    let d = v.pos - proj;
+                                    if d.dot(d) > EDGE_TOL_SQ {
+                                        continue;
+                                    }
+                                    let proj_in = inset_sample_pos(proj, centroid);
+                                    let lifted_proj = [
+                                        proj_in[0] + n.x * COPLANAR_LOS_LIFT,
+                                        proj_in[1] + n.y * COPLANAR_LOS_LIFT,
+                                        proj_in[2] + n.z * COPLANAR_LOS_LIFT,
+                                    ];
+                                    if !bvh.has_line_of_sight(v.lifted, lifted_proj) {
+                                        continue;
+                                    }
+                                    let inv_t = 1.0 - t;
+                                    accum[v.idx][0] += rgb_a[0] * inv_t + rgb_b[0] * t;
+                                    accum[v.idx][1] += rgb_a[1] * inv_t + rgb_b[1] * t;
+                                    accum[v.idx][2] += rgb_a[2] * inv_t + rgb_b[2] * t;
+                                    counts[v.idx] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dst, (sum, &cnt)) in baked_flat.iter_mut().zip(accum.iter().zip(counts.iter())) {
+            if cnt > 0 {
+                let inv = 1.0 / (cnt as f32);
+                dst.static_rgb = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            }
+        }
+    }
+}
+
+fn build_sky_bvh_from_tris(tris: &[Tri]) -> Option<Bvh> {
+    let mut sky_tris = Vec::new();
+    for t in tris {
+        if t.tex_id != SKY_TEX {
+            continue;
+        }
+        let area2 = (t.p1 - t.p0).cross(t.p2 - t.p0).len();
+        if area2 > 1e-6 {
+            sky_tris.push(Triangle::new(
+                [t.p0.x, t.p0.y, t.p0.z],
+                [t.p1.x, t.p1.y, t.p1.z],
+                [t.p2.x, t.p2.y, t.p2.z],
+            ));
+        }
+    }
+    (!sky_tris.is_empty()).then(|| Bvh::build(sky_tris))
 }
 
 fn avg_texture_rgb(tex: &Texture) -> [f32; 3] {
@@ -871,7 +1253,7 @@ fn find_nearest_node(graph: &LightGraph, p: Vec3) -> u16 {
 
 #[inline]
 fn has_node_los(graph: &LightGraph, bvh: &Bvh, node: u16, pos: Vec3, d2: f32) -> bool {
-    if d2 < 0.0064 {
+    if d2 < 1e-6 {
         return true;
     }
     let idx = usize::from(node);
@@ -883,14 +1265,15 @@ fn has_node_los(graph: &LightGraph, bvh: &Bvh, node: u16, pos: Vec3, d2: f32) ->
         (graph.pos_y[idx] - pos.y) * inv,
         (graph.pos_z[idx] - pos.z) * inv,
     ];
-    !bvh.any_hit(orig, dir, 0.02, dist - 0.05)
+    let t_max = (dist - 0.01).max(1e-4);
+    !bvh.any_hit(orig, dir, 1e-4, t_max)
 }
 
 /// O(degree) incremental anchor tracking with full-scan fallback on teleport/spawn.
-fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u16>) -> u16 {
+fn find_visible_anchor_opt(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u16>) -> Option<u16> {
     let n = graph.num_nodes();
     if n == 0 {
-        return 0;
+        return None;
     }
 
     if let Some(start) = hint
@@ -928,7 +1311,7 @@ fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u1
         if let Some((node, d2)) = best_vis {
             let accept_r = graph.radius[usize::from(node)].max(3.5);
             if d2 <= accept_r * accept_r {
-                return node;
+                return Some(node);
             }
         }
     }
@@ -936,16 +1319,10 @@ fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u1
     // Full-scan fallback (first frame, teleport, or occluded local neighborhood).
     let mut best_vis = None;
     let mut best_vis_d2 = f32::INFINITY;
-    let mut best_any = 0u16;
-    let mut best_any_d2 = f32::INFINITY;
 
     for i in 0..n {
         let idx = i as u16;
         let d2 = node_dist_sq(graph, idx, pos);
-        if d2 < best_any_d2 {
-            best_any_d2 = d2;
-            best_any = idx;
-        }
         if d2 >= best_vis_d2 {
             continue;
         }
@@ -954,7 +1331,12 @@ fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u1
             best_vis_d2 = d2;
         }
     }
-    best_vis.unwrap_or(best_any)
+    best_vis
+}
+
+fn find_visible_anchor(graph: &LightGraph, bvh: &Bvh, pos: Vec3, hint: Option<u16>) -> u16 {
+    find_visible_anchor_opt(graph, bvh, pos, hint)
+        .unwrap_or_else(|| find_nearest_node(graph, pos))
 }
 
 #[cfg(test)]
@@ -1065,15 +1447,9 @@ mod tests {
         state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
 
         let rgb_sums = |tris: &[Tri]| -> [u64; 3] {
-            tris.iter()
-                .flat_map(|t| t.vlight.iter())
-                .fold([0u64; 3], |acc, c| {
-                    [
-                        acc[0] + u64::from(c[0]),
-                        acc[1] + u64::from(c[1]),
-                        acc[2] + u64::from(c[2]),
-                    ]
-                })
+            tris.iter().flat_map(|t| t.vlight.iter()).fold([0u64; 3], |acc, c| {
+                [acc[0] + u64::from(c[0]), acc[1] + u64::from(c[1]), acc[2] + u64::from(c[2])]
+            })
         };
         let base = rgb_sums(&render_tris);
 
@@ -1094,14 +1470,8 @@ mod tests {
         let visited = state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
         let lit = rgb_sums(&render_tris);
         assert!(visited > 0);
-        assert!(
-            lit[0] > base[0],
-            "red channel should rise: {lit:?} vs {base:?}"
-        );
-        assert!(
-            lit[2] > base[2],
-            "blue channel should rise: {lit:?} vs {base:?}"
-        );
+        assert!(lit[0] > base[0], "red channel should rise: {lit:?} vs {base:?}");
+        assert!(lit[2] > base[2], "blue channel should rise: {lit:?} vs {base:?}");
 
         state.point_lights.clear();
         state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);

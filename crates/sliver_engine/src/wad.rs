@@ -1155,17 +1155,8 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
         let ceil_name = name_str(&sec.ceil_tex);
         let floor_name = name_str(&sec.floor_tex);
 
-        if ceil_name == "F_SKY1" && area > 2048.0 {
-            let y_sky = (sec.ceil_h as f32 - 12.0).min(sec.floor_h as f32 + 128.0);
-            ctx.lights.push(WadLightHint {
-                pos: doom_to_sliver(cx as f32, cy as f32, y_sky.max(sec.floor_h as f32 + 24.0)),
-                dir: Vec3::new(0.0, -1.0, 0.0),
-                color: [0.84, 0.91, 1.0],
-                intensity: 0.85,
-                range: 14.0,
-                is_spot: false,
-                priority: false,
-            });
+        if ceil_name == "F_SKY1" {
+            // Open-sky sectors receive baked directional sun + sky hemisphere fill in `sliver_baker`.
         } else if let Some((col, inten)) = emissive_ceil_spec(ceil_name) {
             ctx.lights.push(WadLightHint {
                 pos: doom_to_sliver(cx as f32, cy as f32, (sec.ceil_h as f32) - 8.0),

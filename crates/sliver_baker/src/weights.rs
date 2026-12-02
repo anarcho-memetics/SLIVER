@@ -215,6 +215,9 @@ pub fn compute_vertex_binding(
         if !bvh.has_line_of_sight(ray_origin, [nx, ny, nz]) {
             continue;
         }
+        if -(dx * normal[0] + dy * normal[1] + dz * normal[2]) < -0.05 {
+            continue;
+        }
 
         top.push(idx as u16, p);
     }

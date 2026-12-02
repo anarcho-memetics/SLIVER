@@ -374,6 +374,68 @@ impl Engine {
         self.lighting.as_mut().map(|l| &mut l.point_lights)
     }
 
+    /// Computes a collision-safe spawn point near the camera so dropped lights
+    /// never graze or clip through nearby walls, ceilings, or corners.
+    fn safe_light_pos(&self) -> Vec3 {
+        const MARGIN: f32 = 0.25;
+        const WALL_CLEARANCE: f32 = 0.35;
+        const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+        let body = self.walker.pos;
+        let mut pos = self.cam.pos;
+        let to_cam = pos - body;
+        let dist = to_cam.len();
+        if dist > 1e-4 {
+            let dir = to_cam * (1.0 / dist);
+            if let Some((_, hit)) = raycast::raycast_bvh(
+                &self.collision_bvh,
+                &self.collision_tris,
+                body,
+                dir,
+                dist,
+            ) {
+                pos = body + dir * (hit.t - MARGIN).max(0.0);
+            }
+        }
+
+        let probes = [
+            (Vec3::new(1.0, 0.0, 0.0), WALL_CLEARANCE),
+            (Vec3::new(-1.0, 0.0, 0.0), WALL_CLEARANCE),
+            (Vec3::new(0.0, 0.0, 1.0), WALL_CLEARANCE),
+            (Vec3::new(0.0, 0.0, -1.0), WALL_CLEARANCE),
+            (Vec3::new(DIAG, 0.0, DIAG), WALL_CLEARANCE),
+            (Vec3::new(-DIAG, 0.0, DIAG), WALL_CLEARANCE),
+            (Vec3::new(DIAG, 0.0, -DIAG), WALL_CLEARANCE),
+            (Vec3::new(-DIAG, 0.0, -DIAG), WALL_CLEARANCE),
+            (Vec3::new(0.0, 1.0, 0.0), MARGIN),
+            (Vec3::new(0.0, -1.0, 0.0), MARGIN),
+        ];
+        for (dir, clearance) in probes {
+            if let Some((_, hit)) = raycast::raycast_bvh(
+                &self.collision_bvh,
+                &self.collision_tris,
+                pos,
+                dir,
+                clearance,
+            ) {
+                let want = clearance - hit.t;
+                let push_dir = Vec3::new(-dir.x, -dir.y, -dir.z);
+                let max_push = match raycast::raycast_bvh(
+                    &self.collision_bvh,
+                    &self.collision_tris,
+                    pos,
+                    push_dir,
+                    want + 0.05,
+                ) {
+                    Some((_, opp)) => ((opp.t - hit.t) * 0.5).max(0.0),
+                    None => want,
+                };
+                pos = pos + push_dir * want.min(max_push);
+            }
+        }
+        pos
+    }
+
     /// Drops a colored test point light at the current camera position (up to 16 active).
     pub fn drop_test_light(&mut self) -> Option<(usize, &'static str)> {
         const PALETTE: [([f32; 3], &str); 4] = [
@@ -382,13 +444,15 @@ impl Engine {
             ([0.25, 1.0, 0.35], "TOXIC"),
             ([1.0, 0.22, 0.25], "CRIMSON"),
         ];
+        self.lighting.as_ref()?;
+        let pos = self.safe_light_pos();
         let l = self.lighting.as_mut()?;
         if l.point_lights.len() >= 16 {
             return Some((l.point_lights.len(), "MAX"));
         }
         let (color, name) = PALETTE[l.point_lights.len() % PALETTE.len()];
         l.point_lights
-            .push(DynamicPointLight::new(self.cam.pos, color, 9.0, 1.15));
+            .push(DynamicPointLight::new(pos, color, 9.0, 1.15));
         Some((l.point_lights.len(), name))
     }
 
