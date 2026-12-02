@@ -12,4 +12,5 @@ Thumbs.db
 *.WAD
 *.wad
 /wad/
+*.slvg
 *.keystore

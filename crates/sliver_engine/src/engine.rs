@@ -1,11 +1,12 @@
 use crate::controller::{WalkConfig, Walker};
-use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints, playground_lights};
+use crate::lighting::{SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{Camera, Framebuffer, RenderConfig};
 use crate::raycast;
 use crate::scene::{
     Texture, Tri, build_demo_room, build_playground, build_spinner, load_obj, tag_slivers,
 };
+use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
 use crate::wad;
@@ -172,49 +173,38 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(width: usize, height: usize, world: World) -> Self {
-        let collision_tris = world.tris;
-        let (mut world_tris, lighting) = if !world.is_external_map {
-            let (lights, seeds) = demo_room_lights();
-            let (rt, st) = SceneLighting::bake(
-                &collision_tris,
-                &world.textures,
-                &lights,
-                &seeds,
-                0.06,
-                2.0,
-                false,
-            );
-            (rt, Some(st))
-        } else if !world.light_hints.is_empty() || !world.light_seeds.is_empty() {
-            let (lights, seeds) = lights_from_wad_hints(&world.light_hints, &world.light_seeds);
-            let (rt, st) = SceneLighting::bake(
-                &collision_tris,
-                &world.textures,
-                &lights,
-                &seeds,
-                0.04,
-                2.4,
-                true,
-            );
-            (rt, Some(st))
-        } else {
-            (collision_tris.clone(), None)
-        };
+        Self::from_baked(width, height, BakedScene::from_world(world))
+    }
+
+    pub fn from_slvg_bytes(width: usize, height: usize, bytes: &[u8]) -> Result<Self, String> {
+        let scene = load_slvg(bytes).map_err(|e| e.to_string())?;
+        Ok(Self::from_baked(width, height, scene))
+    }
+
+    pub fn from_slvg_file(width: usize, height: usize, path: &Path) -> Result<Self, String> {
+        let scene = load_slvg_file(path)?;
+        Ok(Self::from_baked(width, height, scene))
+    }
+
+    pub fn from_baked(width: usize, height: usize, scene: BakedScene) -> Self {
+        let collision_tris = scene.collision_tris;
+        let mut world_tris = scene.world_tris;
+        let lighting = scene.lighting;
 
         let thresh_idx = 2usize; // default threshold: 12 deg
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
         let collision_bvh = raycast::build_scene_bvh(&collision_tris);
         let world_bvh = raycast::build_scene_bvh(&world_tris);
 
-        let eye_offset = Vec3::new(0.0, world.eye_height - world.walk_cfg.radius, 0.0);
-        let walker = Walker::new(world.walk_cfg, world.body_start);
+        let eye_offset = Vec3::new(0.0, scene.eye_height - scene.walk_cfg.radius, 0.0);
+        let walker = Walker::new(scene.walk_cfg, scene.body_start);
         let bob = ViewBob::new();
         let prev_body_pos = walker.pos;
         let prev_bob = bob;
 
         let cam = Camera {
             pos: walker.pos + eye_offset,
-            yaw: world.start_yaw,
+            yaw: scene.start_yaw,
             pitch: -0.05,
             fov_y_rad: 68.0_f32.to_radians(),
             near: 0.12,
@@ -227,9 +217,9 @@ impl Engine {
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.5,
-            fog_end: world.default_fog_end,
+            fog_end: scene.default_fog_end,
             light_dir: Vec3::new(0.45, 0.82, 0.35).normalize(),
-            sky_tex_id: world.sky_tex_id,
+            sky_tex_id: scene.sky_tex_id,
         };
 
         Self {
@@ -237,16 +227,16 @@ impl Engine {
             collision_bvh,
             world_tris,
             world_bvh,
-            world_textures: world.textures,
+            world_textures: scene.textures,
             lighting,
-            is_external_map: world.is_external_map,
+            is_external_map: scene.is_external_map,
             thresh_idx,
             sliver_count,
             fb: Framebuffer::new(width, height),
             stereo_renderer: StereoRenderer::new(),
             stereo: StereoConfig::cardboard(),
             perf: PerfMonitor::new(),
-            walk_cfg: world.walk_cfg,
+            walk_cfg: scene.walk_cfg,
             eye_offset,
             walker,
             bob,
