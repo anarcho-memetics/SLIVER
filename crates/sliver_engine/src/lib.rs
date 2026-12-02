@@ -9,7 +9,7 @@ pub mod perf;
 pub mod raster;
 pub mod raycast;
 pub mod scene;
+pub mod slvg;
 pub mod stereo;
 pub mod view_bob;
 pub mod wad;
-pub mod slvg;

@@ -9,6 +9,6 @@ pub mod graph;
 pub mod ini;
 pub mod raycast;
 pub mod seeder;
+pub mod slvg;
 pub mod subdivide;
 pub mod weights;
-pub mod slvg;

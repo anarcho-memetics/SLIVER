@@ -142,8 +142,7 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
 
 pub fn save_slvg_file(path: &Path, scene: &BakedScene) -> Result<usize, String> {
     let bytes = save_slvg(scene).map_err(|e| format!("Failed to encode .slvg: {e}"))?;
-    std::fs::write(path, &bytes)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    std::fs::write(path, &bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     Ok(bytes.len())
 }
 
@@ -407,8 +406,8 @@ fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
 const COLL_TRI_BYTES: usize = 36;
 
 fn encode_collision_tris(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
-    let count = u32::try_from(tris.len())
-        .map_err(|_| SlvgError::InvalidData("too many collision tris"))?;
+    let count =
+        u32::try_from(tris.len()).map_err(|_| SlvgError::InvalidData("too many collision tris"))?;
     let mut w = SlvgWriter::with_capacity(4 + tris.len() * COLL_TRI_BYTES);
     w.write_u32(count);
 

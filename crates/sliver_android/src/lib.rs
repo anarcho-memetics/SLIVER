@@ -213,7 +213,6 @@ fn load_engine(app: &AndroidApp) -> Engine {
     engine
 }
 
-
 fn compute_render_size(win_w: i32, win_h: i32) -> (usize, usize) {
     let w = (win_w.max(320)) as usize;
     let h = (win_h.max(240)) as usize;
