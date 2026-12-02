@@ -4,6 +4,7 @@ use android_activity::input::{InputEvent, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use ndk::native_window::NativeWindow;
 use sliver_engine::engine::{Engine, InputState, World};
+use std::ffi::CString;
 use std::time::{Duration, Instant};
 
 const WINDOW_FORMAT_RGBX_8888: i32 = 2;
@@ -142,13 +143,12 @@ fn selected_map_name(app: &AndroidApp) -> String {
         .unwrap_or_else(|| "E1M1".to_string())
 }
 
-fn load_world_from_assets(app: &AndroidApp) -> World {
-    let map_name = selected_map_name(app);
+fn load_world_from_assets(app: &AndroidApp, map_name: &str) -> World {
     let am = app.asset_manager();
     if let Some(mut asset) = am.open(c"DOOM.WAD")
         && let Ok(bytes) = asset.buffer()
     {
-        match World::from_wad_bytes(bytes, Some(map_name.as_str())) {
+        match World::from_wad_bytes(bytes, Some(map_name)) {
             Ok(w) => {
                 println!(
                     "Loaded DOOM.WAD ({}): {} tris, {} textures",
@@ -164,6 +164,55 @@ fn load_world_from_assets(app: &AndroidApp) -> World {
     println!("DOOM.WAD asset not found; falling back to demo_room");
     World::demo_room()
 }
+
+fn load_engine(app: &AndroidApp) -> Engine {
+    let map_name = selected_map_name(app);
+    let t0 = Instant::now();
+    let candidates = [
+        format!("{}.slvg", map_name.to_ascii_lowercase()),
+        format!("{map_name}.slvg"),
+    ];
+
+    if let Some(dir) = app.external_data_path() {
+        for file in &candidates {
+            let path = dir.join(file);
+            if path.exists() {
+                match Engine::from_slvg_file(854, TARGET_RENDER_H, &path) {
+                    Ok(engine) => {
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        println!("Loaded {} in {ms:.1} ms", path.display());
+                        return engine;
+                    }
+                    Err(e) => eprintln!("Failed to load {}: {e}", path.display()),
+                }
+            }
+        }
+    }
+
+    let am = app.asset_manager();
+    for file in &candidates {
+        if let Ok(c_name) = CString::new(file.as_str())
+            && let Some(mut asset) = am.open(&c_name)
+            && let Ok(bytes) = asset.buffer()
+        {
+            match Engine::from_slvg_bytes(854, TARGET_RENDER_H, bytes) {
+                Ok(engine) => {
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    println!("Loaded asset {file} in {ms:.1} ms");
+                    return engine;
+                }
+                Err(e) => eprintln!("Failed to load asset {file}: {e}"),
+            }
+        }
+    }
+
+    let world = load_world_from_assets(app, &map_name);
+    let engine = Engine::new(854, TARGET_RENDER_H, world);
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    println!("Baked {map_name} from WAD/fallback in {ms:.1} ms");
+    engine
+}
+
 
 fn compute_render_size(win_w: i32, win_h: i32) -> (usize, usize) {
     let w = (win_w.max(320)) as usize;
@@ -219,8 +268,7 @@ fn blit_to_window(win: &NativeWindow, src: &[u32], src_w: usize, src_h: usize) {
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
-    let world = load_world_from_assets(&app);
-    let mut engine = Engine::new(854, TARGET_RENDER_H, world);
+    let mut engine = load_engine(&app);
     engine.perf.hud_enabled = true;
     engine.perf.log_enabled = true;
 
