@@ -1,5 +1,5 @@
 use crate::controller::{WalkConfig, Walker};
-use crate::lighting::{SceneLighting, demo_room_lights, playground_lights};
+use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{Camera, Framebuffer, RenderConfig};
 use crate::raycast;
@@ -354,6 +354,42 @@ impl Engine {
             return l.flashlight_on;
         }
         false
+    }
+
+    pub fn add_point_light(&mut self, light: DynamicPointLight) -> usize {
+        if let Some(l) = self.lighting.as_mut() {
+            l.point_lights.push(light);
+            return l.point_lights.len();
+        }
+        0
+    }
+
+    pub fn clear_point_lights(&mut self) {
+        if let Some(l) = self.lighting.as_mut() {
+            l.point_lights.clear();
+        }
+    }
+
+    pub fn point_lights_mut(&mut self) -> Option<&mut Vec<DynamicPointLight>> {
+        self.lighting.as_mut().map(|l| &mut l.point_lights)
+    }
+
+    /// Drops a colored test point light at the current camera position (up to 16 active).
+    pub fn drop_test_light(&mut self) -> Option<(usize, &'static str)> {
+        const PALETTE: [([f32; 3], &str); 4] = [
+            ([1.0, 0.55, 0.15], "AMBER"),
+            ([0.15, 0.75, 1.0], "CYAN"),
+            ([0.25, 1.0, 0.35], "TOXIC"),
+            ([1.0, 0.22, 0.25], "CRIMSON"),
+        ];
+        let l = self.lighting.as_mut()?;
+        if l.point_lights.len() >= 16 {
+            return Some((l.point_lights.len(), "MAX"));
+        }
+        let (color, name) = PALETTE[l.point_lights.len() % PALETTE.len()];
+        l.point_lights
+            .push(DynamicPointLight::new(self.cam.pos, color, 9.0, 1.15));
+        Some((l.point_lights.len(), name))
     }
 
     pub fn toggle_slow_mo(&mut self) -> bool {

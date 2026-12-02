@@ -114,7 +114,7 @@ fn main() {
     let mut render_ms_acc = 0.0_f32;
 
     println!(
-        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | Esc quit"
+        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | Esc quit"
     );
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
@@ -162,6 +162,15 @@ fn main() {
         if window.is_key_pressed(Key::F, KeyRepeat::No) {
             let on = engine.toggle_flashlight();
             println!("Flashlight: {}", if on { "ON" } else { "OFF" });
+        }
+        if window.is_key_pressed(Key::G, KeyRepeat::No)
+            && let Some((count, name)) = engine.drop_test_light()
+        {
+            println!("Dynamic light #{count} ({name})");
+        }
+        if window.is_key_pressed(Key::C, KeyRepeat::No) {
+            engine.clear_point_lights();
+            println!("Dynamic lights cleared");
         }
         if window.is_key_pressed(Key::F10, KeyRepeat::No) {
             let mode = engine.cycle_sbs_distortion();

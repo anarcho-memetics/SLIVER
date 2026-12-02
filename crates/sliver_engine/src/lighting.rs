@@ -5,7 +5,10 @@ use crate::wad::WadLightHint;
 use sliver_baker::direct::{
     BakeConfig, BakedVertex, StaticLight, VertexInput, bake_graph_static, bake_vertices_parallel,
 };
-use sliver_baker::dynamic::{BfsConfig, Flashlight, evaluate_vertex_rgb_u8, propagate_flashlight};
+use sliver_baker::dynamic::{
+    BfsConfig, Flashlight, ProjectileLight, evaluate_vertex_rgb_u8, propagate_flashlight,
+    propagate_projectile,
+};
 use sliver_baker::graph::{DynamicLayer, LightGraph};
 use sliver_baker::ini::LightProfile;
 use sliver_baker::raycast::{Bvh, Triangle};
@@ -18,6 +21,29 @@ const CONTACT_ALPHA: f32 = 0.45;
 const VIS_UNSEEN: f32 = -1.0;
 const VIS_SMOOTH_ALPHA: f32 = 0.14;
 
+/// Runtime omnidirectional dynamic light (torches, flares, projectiles, explosions).
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicPointLight {
+    pub pos: Vec3,
+    pub color: [f32; 3],
+    pub range: f32,
+    pub intensity: f32,
+    /// Cached graph anchor for O(degree) incremental tracking across frames.
+    anchor_hint: Option<u16>,
+}
+
+impl DynamicPointLight {
+    pub fn new(pos: Vec3, color: [f32; 3], range: f32, intensity: f32) -> Self {
+        Self {
+            pos,
+            color,
+            range,
+            intensity,
+            anchor_hint: None,
+        }
+    }
+}
+
 /// Baked lighting state + zero-allocation per-frame dynamic propagation for one scene.
 pub struct SceneLighting {
     pub graph: LightGraph,
@@ -28,12 +54,15 @@ pub struct SceneLighting {
     static_u8: Vec<[[u8; 3]; 3]>,
     /// Per-vertex temporal visibility cache (`VIS_UNSEEN` when outside the beam) to avoid corner pops.
     vis_cache: Vec<f32>,
-    /// Reusable scratch buffer for BVH sphere query candidates.
+    /// Deduplicated candidate triangle indices touched by active dynamic lights this frame.
     cand_tris: Vec<u32>,
+    scratch_cands: Vec<u32>,
     /// Triangle indices modified on the previous frame that may need static restoration.
     dirty_tris: Vec<u32>,
     /// Per-triangle state bits: bit 0 = dirty on previous frame, bit 1 = candidate in current frame.
     dirty_flags: Vec<u8>,
+    /// Active omnidirectional dynamic lights evaluated alongside the flashlight.
+    pub point_lights: Vec<DynamicPointLight>,
     pub flashlight_profile: LightProfile,
     pub bfs_config: BfsConfig,
     pub player_anchor: u16,
@@ -129,8 +158,10 @@ impl SceneLighting {
             static_u8,
             vis_cache,
             cand_tris: Vec::with_capacity(2048),
+            scratch_cands: Vec::with_capacity(2048),
             dirty_tris: Vec::with_capacity(2048),
             dirty_flags,
+            point_lights: Vec::new(),
             flashlight_profile: default_flashlight_profile(),
             bfs_config: BfsConfig::default(),
             player_anchor: 0,
@@ -182,8 +213,10 @@ impl SceneLighting {
             static_u8,
             vis_cache,
             cand_tris: Vec::with_capacity(2048),
+            scratch_cands: Vec::with_capacity(2048),
             dirty_tris: Vec::with_capacity(2048),
             dirty_flags,
+            point_lights: Vec::new(),
             flashlight_profile: default_flashlight_profile(),
             bfs_config: BfsConfig::default(),
             player_anchor: 0,
@@ -209,8 +242,12 @@ impl SceneLighting {
         }
 
         self.dyn_layer.reset_dirty();
+        let has_active_points = self
+            .point_lights
+            .iter()
+            .any(|l| l.range > 0.0 && l.intensity > 1e-4);
 
-        if !self.flashlight_on {
+        if !self.flashlight_on && !has_active_points {
             self.last_visited_nodes = 0;
             if !self.static_synced {
                 for &idx in &self.dirty_tris {
@@ -227,34 +264,59 @@ impl SceneLighting {
             }
             return 0;
         }
-        let anchor_hint = if self.anchor_valid {
-            Some(self.player_anchor)
-        } else {
-            None
-        };
-        self.player_anchor = find_visible_anchor(&self.graph, &self.bvh, cam_pos, anchor_hint);
-        self.anchor_valid = true;
+
         let prof = self.flashlight_profile.clone();
-        // Flat-falloff BFS carrier: steady room reachability mask without node-hop intensity steps.
-        let bfs_range = prof.range + 2.0;
-        let bfs_k = 0.005f32;
-        let bfs_profile = LightProfile {
-            range: bfs_range,
-            falloff_k: bfs_k,
-            f_range: 1.0 / (1.0 + bfs_k * bfs_range * bfs_range),
-            cos_outer: -1.0,
-            cos_inner: -1.0,
-            cos_search: 95.0f32.to_radians().cos(),
-            color: prof.color,
-            intensity: 0.08,
-        };
-        let fl = Flashlight {
-            origin: [cam_pos.x, cam_pos.y, cam_pos.z],
-            dir: [cam_fwd.x, cam_fwd.y, cam_fwd.z],
-            anchor_node: self.player_anchor,
-            profile: bfs_profile,
-        };
-        let visited = propagate_flashlight(&self.graph, &mut self.dyn_layer, &fl, self.bfs_config);
+        let mut visited = 0usize;
+
+        if self.flashlight_on {
+            let anchor_hint = if self.anchor_valid {
+                Some(self.player_anchor)
+            } else {
+                None
+            };
+            self.player_anchor = find_visible_anchor(&self.graph, &self.bvh, cam_pos, anchor_hint);
+            self.anchor_valid = true;
+            // Flat-falloff BFS carrier: steady room reachability mask without node-hop intensity steps.
+            let bfs_range = prof.range + 2.0;
+            let bfs_k = 0.005f32;
+            let bfs_profile = LightProfile {
+                range: bfs_range,
+                falloff_k: bfs_k,
+                f_range: 1.0 / (1.0 + bfs_k * bfs_range * bfs_range),
+                cos_outer: -1.0,
+                cos_inner: -1.0,
+                cos_search: 95.0f32.to_radians().cos(),
+                color: prof.color,
+                intensity: 0.08,
+            };
+            let fl = Flashlight {
+                origin: [cam_pos.x, cam_pos.y, cam_pos.z],
+                dir: [cam_fwd.x, cam_fwd.y, cam_fwd.z],
+                anchor_node: self.player_anchor,
+                profile: bfs_profile,
+            };
+            visited += propagate_flashlight(&self.graph, &mut self.dyn_layer, &fl, self.bfs_config);
+        }
+
+        if has_active_points {
+            for pl in &mut self.point_lights {
+                if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+                    continue;
+                }
+                let anchor = find_visible_anchor(&self.graph, &self.bvh, pl.pos, pl.anchor_hint);
+                pl.anchor_hint = Some(anchor);
+                let proj = ProjectileLight {
+                    origin: [pl.pos.x, pl.pos.y, pl.pos.z],
+                    anchor_node: anchor,
+                    range: pl.range,
+                    color: pl.color,
+                    intensity: pl.intensity,
+                };
+                visited +=
+                    propagate_projectile(&self.graph, &mut self.dyn_layer, &proj, self.bfs_config);
+            }
+        }
+
         self.last_visited_nodes = visited;
         self.static_synced = false;
 
@@ -263,12 +325,33 @@ impl SceneLighting {
         let inv_range_span = 1.0 / (1.0 - prof.f_range).max(1e-4);
         let cam_orig = [cam_pos.x, cam_pos.y, cam_pos.z];
         let max_tri_r2 = (prof.range + 3.0) * (prof.range + 3.0);
-        // Covers both the spotlight cutoff (`range + 3m`) and the BFS bounce carrier (`range + 2m`).
-        let query_radius = prof.range + 6.0;
-
-        world_bvh.query_sphere(cam_pos, query_radius, &mut self.cand_tris);
-        for &idx in &self.cand_tris {
-            self.dirty_flags[idx as usize] |= 2;
+        self.cand_tris.clear();
+        if self.flashlight_on {
+            // Covers both the spotlight cutoff (`range + 3m`) and the BFS bounce carrier (`range + 2m`).
+            world_bvh.query_sphere(cam_pos, prof.range + 6.0, &mut self.scratch_cands);
+            for &idx in &self.scratch_cands {
+                let i = idx as usize;
+                if (self.dirty_flags[i] & 2) == 0 {
+                    self.dirty_flags[i] |= 2;
+                    self.cand_tris.push(idx);
+                }
+            }
+        }
+        if has_active_points {
+            for pl in &self.point_lights {
+                if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+                    continue;
+                }
+                // +6.0 m covers adaptive node influence radius (~1.15 * max_edge_dist) at BFS frontier.
+                world_bvh.query_sphere(pl.pos, pl.range + 6.0, &mut self.scratch_cands);
+                for &idx in &self.scratch_cands {
+                    let i = idx as usize;
+                    if (self.dirty_flags[i] & 2) == 0 {
+                        self.dirty_flags[i] |= 2;
+                        self.cand_tris.push(idx);
+                    }
+                }
+            }
         }
 
         // Restore triangles that were lit last frame and have now left the query sphere.
@@ -311,7 +394,7 @@ impl SceneLighting {
             let c_d2 = cx * cx + cy * cy + cz * cz;
             let c_fwd = cx * cam_fwd.x + cy * cam_fwd.y + cz * cam_fwd.z;
 
-            let mut can_spot = c_d2 <= max_tri_r2 && c_fwd > -3.0;
+            let mut can_spot = self.flashlight_on && c_d2 <= max_tri_r2 && c_fwd > -3.0;
             if can_spot && c_d2 > 25.0 {
                 let qx = cx + cam_fwd.x * 1.5;
                 let qy = cy + cam_fwd.y * 1.5;
@@ -394,7 +477,7 @@ impl SceneLighting {
                                     in_beam = true;
                                     any_in_beam = true;
                                     let mut target_vis = 0.0f32;
-                                    if active[k] {
+                                    if !has_active_points && active[k] {
                                         let mut dyn_max = 0.0f32;
                                         let count = bv.binding.len();
                                         for j in 0..count {
@@ -967,5 +1050,66 @@ mod tests {
             assert_eq!(tracked, exact, "anchor mismatch at {pos:?}");
             hint = Some(tracked);
         }
+    }
+    #[test]
+    fn multiple_dynamic_point_lights_accumulate_and_restore_cleanly() {
+        let raw = build_demo_room();
+        let (lights, seeds) = demo_room_lights();
+        let (mut render_tris, mut state) =
+            SceneLighting::bake(&raw, &[], &lights, &seeds, 0.05, 2.0, false);
+        let world_bvh = crate::raycast::build_scene_bvh(&render_tris);
+
+        let cam_pos = Vec3::new(0.0, 1.5, 3.0);
+        let cam_fwd = Vec3::new(0.0, 0.0, -1.0);
+        state.flashlight_on = false;
+        state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+
+        let rgb_sums = |tris: &[Tri]| -> [u64; 3] {
+            tris.iter()
+                .flat_map(|t| t.vlight.iter())
+                .fold([0u64; 3], |acc, c| {
+                    [
+                        acc[0] + u64::from(c[0]),
+                        acc[1] + u64::from(c[1]),
+                        acc[2] + u64::from(c[2]),
+                    ]
+                })
+        };
+        let base = rgb_sums(&render_tris);
+
+        // Two colored lights on opposite sides of the hall (red-orange and cyan-blue).
+        state.point_lights.push(DynamicPointLight::new(
+            Vec3::new(-4.0, 1.4, -3.5),
+            [1.0, 0.25, 0.1],
+            7.0,
+            0.9,
+        ));
+        state.point_lights.push(DynamicPointLight::new(
+            Vec3::new(4.0, 1.4, -3.5),
+            [0.1, 0.6, 1.0],
+            7.0,
+            0.9,
+        ));
+
+        let visited = state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+        let lit = rgb_sums(&render_tris);
+        assert!(visited > 0);
+        assert!(
+            lit[0] > base[0],
+            "red channel should rise: {lit:?} vs {base:?}"
+        );
+        assert!(
+            lit[2] > base[2],
+            "blue channel should rise: {lit:?} vs {base:?}"
+        );
+
+        state.point_lights.clear();
+        state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+        assert_eq!(
+            rgb_sums(&render_tris),
+            base,
+            "clearing point lights must restore exact static lighting"
+        );
+        assert!(state.dirty_tris.is_empty());
     }
 }
