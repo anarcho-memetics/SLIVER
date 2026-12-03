@@ -214,6 +214,7 @@ impl Engine {
             debug_slivers: false,
             textures_enabled: true,
             vertex_lighting: lighting.is_some(),
+            specular_enabled: true,
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.5,
@@ -463,6 +464,11 @@ impl Engine {
 
     pub fn toggle_textures(&mut self) {
         self.cfg.textures_enabled = !self.cfg.textures_enabled;
+    }
+
+    pub fn toggle_specular(&mut self) -> bool {
+        self.cfg.specular_enabled = !self.cfg.specular_enabled;
+        self.cfg.specular_enabled
     }
 
     pub fn toggle_sbs(&mut self) -> bool {

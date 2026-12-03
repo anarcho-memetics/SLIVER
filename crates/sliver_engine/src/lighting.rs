@@ -6,8 +6,7 @@ use sliver_baker::direct::{
     BakeConfig, BakedVertex, StaticLight, SunLight, VertexInput, bake_graph_static_with_sky,
     bake_vertices_parallel,};
 use sliver_baker::dynamic::{
-    BfsConfig, Flashlight, ProjectileLight, evaluate_vertex_rgb_u8, propagate_flashlight,
-    propagate_projectile,
+    BfsConfig, Flashlight, evaluate_vertex_rgb_u8, propagate_flashlight,
 };
 use sliver_baker::graph::{DynamicLayer, LightGraph};
 use sliver_baker::ini::LightProfile;
@@ -63,6 +62,8 @@ pub struct SceneLighting {
     dirty_flags: Vec<u8>,
     /// Active omnidirectional dynamic lights evaluated alongside the flashlight.
     pub point_lights: Vec<DynamicPointLight>,
+    /// Indices into `point_lights` whose influence sphere intersects the camera view cone.
+    visible_points: Vec<usize>,
     pub flashlight_profile: LightProfile,
     pub bfs_config: BfsConfig,
     pub player_anchor: u16,
@@ -187,6 +188,7 @@ impl SceneLighting {
             dirty_tris: Vec::with_capacity(2048),
             dirty_flags,
             point_lights: Vec::new(),
+            visible_points: Vec::with_capacity(16),
             flashlight_profile: default_flashlight_profile(),
             bfs_config: BfsConfig::default(),
             player_anchor: 0,
@@ -242,6 +244,7 @@ impl SceneLighting {
             dirty_tris: Vec::with_capacity(2048),
             dirty_flags,
             point_lights: Vec::new(),
+            visible_points: Vec::with_capacity(16),
             flashlight_profile: default_flashlight_profile(),
             bfs_config: BfsConfig::default(),
             player_anchor: 0,
@@ -267,10 +270,28 @@ impl SceneLighting {
         }
 
         self.dyn_layer.reset_dirty();
-        let has_active_points = self
-            .point_lights
-            .iter()
-            .any(|l| l.range > 0.0 && l.intensity > 1e-4);
+
+        // Broad view-cone sphere cull (~62 deg half-angle) so off-screen lights cost 0 ms.
+        const CULL_TAN: f32 = 1.88;
+        const CULL_INV_COS: f32 = 2.13;
+        self.visible_points.clear();
+        for (idx, pl) in self.point_lights.iter().enumerate() {
+            if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+                continue;
+            }
+            let r = pl.range + 2.5;
+            let rel = pl.pos - cam_pos;
+            let fwd = rel.dot(cam_fwd);
+            if fwd < -r {
+                continue;
+            }
+            let perp_sq = (rel.dot(rel) - fwd * fwd).max(0.0);
+            let max_perp = fwd.max(0.0) * CULL_TAN + r * CULL_INV_COS;
+            if perp_sq <= max_perp * max_perp {
+                self.visible_points.push(idx);
+            }
+        }
+        let has_active_points = !self.visible_points.is_empty();
 
         if !self.flashlight_on && !has_active_points {
             self.last_visited_nodes = 0;
@@ -324,31 +345,7 @@ impl SceneLighting {
         }
 
         if has_active_points {
-            let bounce_cfg = BfsConfig {
-                max_depth: 0,
-                ..self.bfs_config
-            };
-            for pl in &mut self.point_lights {
-                if pl.range <= 0.0 || pl.intensity <= 1e-4 {
-                    continue;
-                }
-                let Some(anchor) =
-                    find_visible_anchor_opt(&self.graph, &self.bvh, pl.pos, pl.anchor_hint)
-                else {
-                    pl.anchor_hint = None;
-                    continue;
-                };
-                pl.anchor_hint = Some(anchor);
-                let proj = ProjectileLight {
-                    origin: [pl.pos.x, pl.pos.y, pl.pos.z],
-                    anchor_node: anchor,
-                    range: pl.range,
-                    color: pl.color,
-                    intensity: 0.0,
-                };
-                visited +=
-                    propagate_projectile(&self.graph, &mut self.dyn_layer, &proj, bounce_cfg);
-            }
+            visited += self.visible_points.len();
         }
 
         self.last_visited_nodes = visited;
@@ -391,10 +388,8 @@ impl SceneLighting {
             }
         }
         if has_active_points {
-            for pl in &self.point_lights {
-                if pl.range <= 0.0 || pl.intensity <= 1e-4 {
-                    continue;
-                }
+            for &p_idx in &self.visible_points {
+                let pl = &self.point_lights[p_idx];
                 world_bvh.query_sphere(pl.pos, pl.range + 2.5, &mut self.scratch_cands);
                 for &idx in &self.scratch_cands {
                     let i = idx as usize;
@@ -442,6 +437,18 @@ impl SceneLighting {
 
             let tri_centroid = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
             let n = tri.normal();
+            // Skip triangles facing away from the camera (with SBS eye-offset slack).
+            if n.dot(cam_pos - tri.p0) <= -0.15 {
+                if was_dirty {
+                    tri.vlight = s_rgb;
+                    for v in &mut self.vis_cache[v_base..v_base + 3] {
+                        if *v >= 0.0 {
+                            *v = VIS_UNSEEN;
+                        }
+                    }
+                }
+                continue;
+            }
             let cx = tri_centroid.x - cam_pos.x;
             let cy = tri_centroid.y - cam_pos.y;
             let cz = tri_centroid.z - cam_pos.z;
@@ -465,10 +472,8 @@ impl SceneLighting {
             }
 
             let can_point = has_active_points
-                && self.point_lights.iter().any(|pl| {
-                    if pl.range <= 0.0 || pl.intensity <= 1e-4 {
-                        return false;
-                    }
+                && self.visible_points.iter().any(|&p_idx| {
+                    let pl = &self.point_lights[p_idx];
                     let d = tri_centroid - pl.pos;
                     let max_r = pl.range + 3.0;
                     d.dot(d) <= max_r * max_r && n.dot(pl.pos - tri.p0) > 0.0
@@ -580,10 +585,8 @@ impl SceneLighting {
 
                 let mut pt_rgb = [0.0f32; 3];
                 if can_point {
-                    for pl in &self.point_lights {
-                        if pl.range <= 0.0 || pl.intensity <= 1e-4 {
-                            continue;
-                        }
+                    for &p_idx in &self.visible_points {
+                        let pl = &self.point_lights[p_idx];
                         let lx = pl.pos.x - vp.x;
                         let ly = pl.pos.y - vp.y;
                         let lz = pl.pos.z - vp.z;

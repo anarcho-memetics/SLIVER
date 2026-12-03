@@ -45,6 +45,7 @@ pub struct RenderConfig {
     pub debug_slivers: bool,
     pub textures_enabled: bool,
     pub vertex_lighting: bool,
+    pub specular_enabled: bool,
     pub fog_enabled: bool,
     pub fog_color: [u8; 3],
     pub fog_start: f32,
@@ -61,6 +62,14 @@ struct FogParams {
     iz_far: f32,
     inv_iz_span: f32,
     enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SpecParams {
+    l_view: [f32; 3],
+    inv_focal: f32,
+    cx: f32,
+    cy: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +100,8 @@ struct TriStyle {
     solid_packed: u32,
     allow_fog: bool,
     use_gouraud: bool,
+    use_specular: bool,
+    nv: [f32; 3],
 }
 #[derive(Clone, Copy)]
 struct SkyRow {
@@ -146,11 +157,13 @@ struct ProjectedTri {
     sort_iz: f32,
     /// Conservative upper bound on interpolated `1/z` for Hi-Z rejection.
     max_iz: f32,
+    nv: [f32; 3],
     solid_packed: u32,
     shade256: u32,
     tex_id: u16,
     need_fog: bool,
     use_gouraud: bool,
+    use_specular: bool,
 }
 
 /// Lazy 8x8 hierarchical-Z grid local to one horizontal band.
@@ -281,6 +294,7 @@ struct PoolJob {
     textures: Arc<Vec<Texture>>,
     sky_lut: Arc<SkyLut>,
     fog: FogParams,
+    spec: SpecParams,
     clear_packed: Option<u32>,
 }
 
@@ -289,6 +303,7 @@ struct PoolPass<'a> {
     textures: &'a Arc<Vec<Texture>>,
     sky_lut: &'a Arc<SkyLut>,
     fog: FogParams,
+    spec: SpecParams,
     clear_packed: Option<u32>,
 }
 
@@ -354,7 +369,7 @@ impl BandPool {
             let handle = thread::spawn(move || {
                 let mut last_gen = 0u64;
                 loop {
-                    let (projected, textures, sky_lut, fog, clear_packed) = {
+                    let (projected, textures, sky_lut, fog, spec, clear_packed) = {
                         let mut guard = shared_w.state.lock().unwrap();
                         while !guard.shutdown
                             && guard.job.as_ref().is_none_or(|j| j.generation == last_gen)
@@ -371,6 +386,7 @@ impl BandPool {
                             Arc::clone(&j.textures),
                             Arc::clone(&j.sky_lut),
                             j.fog,
+                            j.spec,
                             j.clear_packed,
                         )
                     };
@@ -392,7 +408,7 @@ impl BandPool {
                             width,
                             y0: band_y0,
                         };
-                        rasterize_band::<true>(&mut band, &projected, &textures, &sky_lut, fog);
+                        rasterize_band::<true>(&mut band, &projected, &textures, &sky_lut, fog, spec);
                     }
 
                     // Drop Arc clones before signaling done so main thread's Arc::make_mut reuses buffers.
@@ -444,6 +460,7 @@ impl BandPool {
                 pass.textures,
                 pass.sky_lut,
                 pass.fog,
+                pass.spec,
             );
             return;
         }
@@ -466,6 +483,7 @@ impl BandPool {
                 textures: Arc::clone(pass.textures),
                 sky_lut: Arc::clone(pass.sky_lut),
                 fog: pass.fog,
+                spec: pass.spec,
                 clear_packed: pass.clear_packed,
             });
             guard.remaining = n_workers;
@@ -492,6 +510,7 @@ impl BandPool {
                 pass.textures,
                 pass.sky_lut,
                 pass.fog,
+                pass.spec,
             );
         }
 
@@ -632,6 +651,16 @@ impl Framebuffer {
             inv_iz_span: 256.0 / (iz_near - iz_far),
             enabled: cfg.fog_enabled,
         };
+        let spec = SpecParams {
+            l_view: [
+                cfg.light_dir.dot(right),
+                cfg.light_dir.dot(up),
+                cfg.light_dir.dot(forward),
+            ],
+            inv_focal: 1.0 / focal,
+            cx: wf * 0.5,
+            cy: hf * 0.5,
+        };
         let pctx = ProjCtx {
             width: self.width,
             height: self.height,
@@ -721,6 +750,12 @@ impl Framebuffer {
             };
 
             let use_gouraud = cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri;
+            let use_specular = cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && n.y > 0.7;
+            let nv = if use_specular {
+                [n.dot(right), n.dot(up), n.dot(forward)]
+            } else {
+                [0.0; 3]
+            };
             let (shade256, solid_packed) = if tex_id == SKY_TEX {
                 (256, 0)
             } else if is_sky_tri {
@@ -760,6 +795,8 @@ impl Framebuffer {
                 solid_packed,
                 allow_fog: !is_sky_tri,
                 use_gouraud,
+                use_specular,
+                nv,
             };
 
             for c in &clipped[..count] {
@@ -815,9 +852,23 @@ impl Framebuffer {
                 y0: 0,
             };
             if self.hiz_enabled {
-                rasterize_band::<true>(&mut band, &self.projected, textures, &self.sky_lut, fog);
+                rasterize_band::<true>(
+                    &mut band,
+                    &self.projected,
+                    textures,
+                    &self.sky_lut,
+                    fog,
+                    spec,
+                );
             } else {
-                rasterize_band::<false>(&mut band, &self.projected, textures, &self.sky_lut, fog);
+                rasterize_band::<false>(
+                    &mut band,
+                    &self.projected,
+                    textures,
+                    &self.sky_lut,
+                    fog,
+                    spec,
+                );
             }
         } else {
             let tex_arc = self.cached_textures(textures);
@@ -837,6 +888,7 @@ impl Framebuffer {
                         textures: &tex_arc,
                         sky_lut: &self.sky_lut,
                         fog,
+                        spec,
                         clear_packed,
                     },
                 );
@@ -991,11 +1043,13 @@ fn project_tri(
         db_dy,
         sort_iz: iz0 + iz1 + iz2,
         max_iz,
+        nv: style.nv,
         solid_packed: style.solid_packed,
         shade256: style.shade256,
         tex_id: style.tex_id,
         need_fog,
         use_gouraud: style.use_gouraud,
+        use_specular: style.use_specular,
     })
 }
 
@@ -1141,6 +1195,7 @@ fn rasterize_band<const USE_HIZ: bool>(
     textures: &[Texture],
     sky_lut: &SkyLut,
     fog: FogParams,
+    spec: SpecParams,
 ) {
     let band_rows = band.color.len() / band.width;
     if band_rows == 0 {
@@ -1176,38 +1231,76 @@ fn rasterize_band<const USE_HIZ: bool>(
             scan_sky(band, y0, y1, tri, tex, sky_lut);
         } else if tri.tex_id != NO_TEX {
             let tex = &textures[tri.tex_id as usize];
-            match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
-                (true, true, true) => {
-                    scan_textured::<true, true, true>(band, y0, y1, tri, tex, fog)
+            if tri.use_specular {
+                match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
+                    (true, true, true) => {
+                        scan_textured::<true, true, true, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (true, false, true) => {
+                        scan_textured::<true, false, true, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, true, true) => {
+                        scan_textured::<false, true, true, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, false, true) => {
+                        scan_textured::<false, false, true, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (true, true, false) => {
+                        scan_textured::<true, true, false, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (true, false, false) => {
+                        scan_textured::<true, false, false, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, true, false) => {
+                        scan_textured::<false, true, false, true>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, false, false) => scan_textured::<false, false, false, true>(
+                        band, y0, y1, tri, tex, fog, spec,
+                    ),
                 }
-                (true, false, true) => {
-                    scan_textured::<true, false, true>(band, y0, y1, tri, tex, fog)
-                }
-                (false, true, true) => {
-                    scan_textured::<false, true, true>(band, y0, y1, tri, tex, fog)
-                }
-                (false, false, true) => {
-                    scan_textured::<false, false, true>(band, y0, y1, tri, tex, fog)
-                }
-                (true, true, false) => {
-                    scan_textured::<true, true, false>(band, y0, y1, tri, tex, fog)
-                }
-                (true, false, false) => {
-                    scan_textured::<true, false, false>(band, y0, y1, tri, tex, fog)
-                }
-                (false, true, false) => {
-                    scan_textured::<false, true, false>(band, y0, y1, tri, tex, fog)
-                }
-                (false, false, false) => {
-                    scan_textured::<false, false, false>(band, y0, y1, tri, tex, fog)
+            } else {
+                match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
+                    (true, true, true) => {
+                        scan_textured::<true, true, true, false>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (true, false, true) => {
+                        scan_textured::<true, false, true, false>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, true, true) => {
+                        scan_textured::<false, true, true, false>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (false, false, true) => scan_textured::<false, false, true, false>(
+                        band, y0, y1, tri, tex, fog, spec,
+                    ),
+                    (true, true, false) => {
+                        scan_textured::<true, true, false, false>(band, y0, y1, tri, tex, fog, spec)
+                    }
+                    (true, false, false) => scan_textured::<true, false, false, false>(
+                        band, y0, y1, tri, tex, fog, spec,
+                    ),
+                    (false, true, false) => scan_textured::<false, true, false, false>(
+                        band, y0, y1, tri, tex, fog, spec,
+                    ),
+                    (false, false, false) => scan_textured::<false, false, false, false>(
+                        band, y0, y1, tri, tex, fog, spec,
+                    ),
                 }
             }
         } else {
-            match (tri.need_fog, tri.use_gouraud) {
-                (true, true) => scan_solid::<true, true>(band, y0, y1, tri, fog),
-                (false, true) => scan_solid::<false, true>(band, y0, y1, tri, fog),
-                (true, false) => scan_solid::<true, false>(band, y0, y1, tri, fog),
-                (false, false) => scan_solid::<false, false>(band, y0, y1, tri, fog),
+            if tri.use_specular {
+                match (tri.need_fog, tri.use_gouraud) {
+                    (true, true) => scan_solid::<true, true, true>(band, y0, y1, tri, fog, spec),
+                    (false, true) => scan_solid::<false, true, true>(band, y0, y1, tri, fog, spec),
+                    (true, false) => scan_solid::<true, false, true>(band, y0, y1, tri, fog, spec),
+                    (false, false) => scan_solid::<false, false, true>(band, y0, y1, tri, fog, spec),
+                }
+            } else {
+                match (tri.need_fog, tri.use_gouraud) {
+                    (true, true) => scan_solid::<true, true, false>(band, y0, y1, tri, fog, spec),
+                    (false, true) => scan_solid::<false, true, false>(band, y0, y1, tri, fog, spec),
+                    (true, false) => scan_solid::<true, false, false>(band, y0, y1, tri, fog, spec),
+                    (false, false) => scan_solid::<false, false, false>(band, y0, y1, tri, fog, spec),
+                }
             }
         }
     }
@@ -1315,12 +1408,13 @@ fn scan_sky(
     }
 }
 
-fn scan_solid<const FOG: bool, const GOURAUD: bool>(
+fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
     band: &mut Band<'_>,
     y0: usize,
     y1: usize,
     tri: &ProjectedTri,
     fog: FogParams,
+    spec: SpecParams,
 ) {
     let solid_packed = tri.solid_packed;
 
@@ -1341,8 +1435,38 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
             let color_slice = &mut band.color[local_row + x_start..=local_row + x_end];
             let mut iz = iz_row + tri.diz_dx * ((x_start - tri.min_x) as f32);
             let mut wrote = false;
+            let py = y as f32 + 0.5;
+            let mut spec0 = if SPEC {
+                eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+            } else {
+                0.0
+            };
+            let mut spec_fp = 0i32;
+            let mut dspec_fp = 0i32;
+            let mut spec_rem = 0usize;
+            let total_end = x_end + 1;
+            let mut px_x = x_start;
 
             for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
+                if SPEC && spec_rem == 0 {
+                    let remaining = total_end - px_x;
+                    let chunk = remaining.min(SPAN_SIZE);
+                    let (dspec, next_s) = if remaining > SPAN_SIZE {
+                        let s1 =
+                            eval_blinn_phong((px_x + SPAN_SIZE) as f32 + 0.5, py, tri.nv, spec);
+                        ((s1 - spec0) * INV_SPAN_SIZE, s1)
+                    } else if chunk > 1 {
+                        let s1 =
+                            eval_blinn_phong((px_x + chunk - 1) as f32 + 0.5, py, tri.nv, spec);
+                        ((s1 - spec0) / ((chunk - 1) as f32), s1)
+                    } else {
+                        (0.0, spec0)
+                    };
+                    spec_fp = (spec0 * 65536.0) as i32;
+                    dspec_fp = (dspec * 65536.0) as i32;
+                    spec0 = next_s;
+                    spec_rem = chunk;
+                }
                 let (lr, lg, lb) = if GOURAUD {
                     light_step.next_rgb()
                 } else {
@@ -1352,9 +1476,20 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
                     *iz_cell = iz;
                     wrote = true;
                     let base = if GOURAUD {
-                        modulate_xrgb8888(solid_packed, lr, lg, lb)
+                        let m = modulate_xrgb8888(solid_packed, lr, lg, lb);
+                        if SPEC {
+                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                            add_specular_packed(m, s256, lr, lg, lb)
+                        } else {
+                            m
+                        }
                     } else {
-                        solid_packed
+                        if SPEC {
+                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                            add_specular_packed(solid_packed, s256, 256, 256, 256)
+                        } else {
+                            solid_packed
+                        }
                     };
                     *col_cell = if FOG {
                         if iz >= fog.iz_near {
@@ -1370,6 +1505,11 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
                     };
                 }
                 iz += tri.diz_dx;
+                if SPEC {
+                    spec_fp = spec_fp.wrapping_add(dspec_fp);
+                    spec_rem -= 1;
+                    px_x += 1;
+                }
             }
             if wrote {
                 band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
@@ -1378,13 +1518,14 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool>(
     }
 }
 
-fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
+fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
     band: &mut Band<'_>,
     y0: usize,
     y1: usize,
     tri: &ProjectedTri,
     tex: &Texture,
     fog: FogParams,
+    spec: SpecParams,
 ) {
     let shade256 = tri.shade256;
     let tw = tex.width;
@@ -1414,6 +1555,12 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
             let mut z0 = 1.0 / iz.max(1e-7);
             let mut u0 = uz * z0;
             let mut v0 = vz * z0;
+            let py = y as f32 + 0.5;
+            let mut spec0 = if SPEC {
+                eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+            } else {
+                0.0
+            };
 
             let mut x = x_start;
             let total_end = x_end + 1;
@@ -1447,6 +1594,21 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                     ((u1 - u0) * inv_s, (v1 - v0) * inv_s, None)
                 } else {
                     (0.0, 0.0, None)
+                };
+
+                let (mut spec_fp, dspec_fp, next_spec) = if SPEC {
+                    let (dspec, next_s) = if remaining > SPAN_SIZE {
+                        let s1 = eval_blinn_phong(end_x as f32 + 0.5, py, tri.nv, spec);
+                        ((s1 - spec0) * INV_SPAN_SIZE, Some(s1))
+                    } else if chunk > 1 {
+                        let s1 = eval_blinn_phong((end_x - 1) as f32 + 0.5, py, tri.nv, spec);
+                        ((s1 - spec0) / ((chunk - 1) as f32), None)
+                    } else {
+                        (0.0, None)
+                    };
+                    ((spec0 * 65536.0) as i32, (dspec * 65536.0) as i32, next_s)
+                } else {
+                    (0, 0, None)
                 };
 
                 let (pixels, w_mask, h_mask, w_shift, uv_shift) = if POW2 {
@@ -1491,9 +1653,21 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                                 ty * tw + tx
                             };
                             let lit = if GOURAUD {
-                                modulate_xrgb8888(pixels[idx], lr, lg, lb)
+                                let m = modulate_xrgb8888(pixels[idx], lr, lg, lb);
+                                if SPEC {
+                                    let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                    add_specular_packed(m, s256, lr, lg, lb)
+                                } else {
+                                    m
+                                }
                             } else {
-                                scale_packed(pixels[idx], shade256)
+                                let m = scale_packed(pixels[idx], shade256);
+                                if SPEC {
+                                    let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                    add_specular_packed(m, s256, shade256, shade256, shade256)
+                                } else {
+                                    m
+                                }
                             };
                             *col_cell = if FOG && cur_iz < fog.iz_near {
                                 let t256 = ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
@@ -1506,6 +1680,9 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                     cur_iz += tri.diz_dx;
                     u_fp = u_fp.wrapping_add(du_fp);
                     v_fp = v_fp.wrapping_add(dv_fp);
+                    if SPEC {
+                        spec_fp = spec_fp.wrapping_add(dspec_fp);
+                    }
                 }
 
                 if let Some((iz_n, uz_n, vz_n, z1, u1, v1)) = next_state {
@@ -1516,6 +1693,9 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
                     u0 = u1;
                     v0 = v1;
                 }
+                if let Some(s1) = next_spec {
+                    spec0 = s1;
+                }
                 x = end_x;
             }
             if wrote {
@@ -1523,6 +1703,53 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool>(
             }
         }
     }
+}
+
+/// Evaluates Blinn-Phong + grazing Fresnel specular intensity in `0.0..=256.0` for one pixel.
+#[inline(always)]
+fn eval_blinn_phong(px: f32, py: f32, nv: [f32; 3], sp: SpecParams) -> f32 {
+    const SPEC_GAIN: f32 = 1.15;
+
+    let rx = (px - sp.cx) * sp.inv_focal;
+    let ry = (sp.cy - py) * sp.inv_focal;
+    let inv_r = 1.0 / (rx * rx + ry * ry + 1.0).sqrt();
+    let vx = -rx * inv_r;
+    let vy = -ry * inv_r;
+    let vz = -inv_r;
+
+    let hx = sp.l_view[0] + vx;
+    let hy = sp.l_view[1] + vy;
+    let hz = sp.l_view[2] + vz;
+    let h_len2 = hx * hx + hy * hy + hz * hz;
+    if h_len2 <= 1e-8 {
+        return 0.0;
+    }
+    let ndh = (nv[0] * hx + nv[1] * hy + nv[2] * hz) / h_len2.sqrt();
+    if ndh <= 0.0 {
+        return 0.0;
+    }
+
+    let s2 = ndh * ndh;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    let s16 = s8 * s8;
+
+    let ndv = (nv[0] * vx + nv[1] * vy + nv[2] * vz).clamp(0.0, 1.0);
+    let one_m = 1.0 - ndv;
+    let fresnel = 0.30 + 0.70 * (one_m * one_m * one_m);
+
+    (s16 * fresnel * SPEC_GAIN * 256.0).min(256.0)
+}
+
+#[inline(always)]
+fn add_specular_packed(lit: u32, spec256: u32, lr: u32, lg: u32, lb: u32) -> u32 {
+    if spec256 == 0 {
+        return lit;
+    }
+    let r = ((lit >> 16) & 0xFF) + ((spec256 * ((lr * lr) >> 8)) >> 8);
+    let g = ((lit >> 8) & 0xFF) + ((spec256 * ((lg * lg) >> 8)) >> 8);
+    let b = (lit & 0xFF) + ((spec256 * ((lb * lb) >> 8)) >> 8);
+    (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
 }
 
 /// Fast `floor(log2(sqrt(rho2)))` using IEEE-754 exponent bits (zero transcendental calls).
@@ -1666,6 +1893,7 @@ mod tests {
             debug_slivers: false,
             textures_enabled: true,
             vertex_lighting: false,
+            specular_enabled: false,
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.0,
@@ -1673,6 +1901,55 @@ mod tests {
             light_dir: Vec3::new(0.4, 0.8, 0.3).normalize(),
             sky_tex_id: None,
         }
+    }
+
+    #[test]
+    fn specular_brightens_floor_and_matches_multithreaded_bit_for_bit() {
+        let mut tris = build_demo_room();
+        let tex = Texture::new(64, 64, vec![0x0080_8080; 64 * 64]);
+        for t in &mut tris {
+            t.vlight = [[200, 200, 200]; 3];
+            t.tex_id = 0;
+            t.uv0 = [0.0, 0.0];
+            t.uv1 = [64.0, 0.0];
+            t.uv2 = [64.0, 64.0];
+        }
+        // Look downward toward light_dir = (0.4, 0.8, 0.3) so the floor catches the specular lobe.
+        let cam = Camera {
+            pos: Vec3::new(-2.0, 1.6, -4.0),
+            yaw: 2.3,
+            pitch: -0.35,
+            fov_y_rad: 60.0_f32.to_radians(),
+            near: 0.05,
+        };
+        let mut cfg = test_cfg();
+        cfg.vertex_lighting = true;
+
+        let mut fb_off = Framebuffer::new(320, 180);
+        fb_off.num_threads = 1;
+        fb_off.clear(cfg.fog_color);
+        fb_off.draw_triangles(&tris, std::slice::from_ref(&tex), &cam, &cfg);
+
+        cfg.specular_enabled = true;
+        let mut fb_st = Framebuffer::new(320, 180);
+        fb_st.num_threads = 1;
+        fb_st.clear(cfg.fog_color);
+        fb_st.draw_triangles(&tris, std::slice::from_ref(&tex), &cam, &cfg);
+
+        let mut fb_mt = Framebuffer::new(320, 180);
+        fb_mt.num_threads = 4;
+        fb_mt.clear(cfg.fog_color);
+        fb_mt.draw_triangles(&tris, std::slice::from_ref(&tex), &cam, &cfg);
+
+        let luma = |fb: &Framebuffer| -> u64 {
+            fb.color
+                .iter()
+                .map(|&c| ((c >> 16) & 0xFF) as u64 + ((c >> 8) & 0xFF) as u64 + (c & 0xFF) as u64)
+                .sum()
+        };
+        assert!(luma(&fb_st) > luma(&fb_off), "specular should brighten lit floor");
+        assert_eq!(fb_st.color, fb_mt.color);
+        assert_eq!(fb_st.inv_z, fb_mt.inv_z);
     }
 
     #[test]

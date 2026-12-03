@@ -288,6 +288,7 @@ mod tests {
         RenderConfig {
             debug_slivers: false,
             textures_enabled: false,
+            specular_enabled: false,
             fog_enabled: false,
             fog_color: [10, 12, 16],
             fog_start: 4.0,
