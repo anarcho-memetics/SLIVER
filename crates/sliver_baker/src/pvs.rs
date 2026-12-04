@@ -35,9 +35,9 @@ impl Default for PvsConfig {
         Self {
             cell_size_xz: 3.0,
             cell_size_y: 3.0,
-            rays_per_viewpoint: 2084,
-            max_viewpoints_per_cell: 12,
-            local_margin: 4.5,
+            rays_per_viewpoint: 1024,
+            max_viewpoints_per_cell: 14,
+            local_margin: 1.5,
         }
     }
 }
@@ -226,11 +226,12 @@ pub fn bake_pvs(tris: &[PvsTriInput], extra_seeds: &[[f32; 3]], cfg: PvsConfig) 
         ];
         let cmax = [cmin[0] + cell_xz, cmin[1] + cell_y, cmin[2] + cell_xz];
         let pts = buckets.remove(&(gx, gy, gz)).unwrap_or_default();
-        let viewpoints = select_cell_viewpoints(&pts, cmin, cmax, max_vps, &bvh);
+        let (viewpoints, single_pocket) = select_cell_viewpoints(&pts, cmin, cmax, max_vps, &bvh);
         jobs.push(CellJob {
             cmin,
             cmax,
             viewpoints,
+            single_pocket,
         });
     }
 
@@ -262,6 +263,16 @@ pub fn bake_pvs(tris: &[PvsTriInput], extra_seeds: &[[f32; 3]], cfg: PvsConfig) 
                 });
             }
         });
+
+        dilate_visible_neighbors(
+            &jobs,
+            &cell_to_row,
+            [dx, dy, dz],
+            row_words,
+            &bvh,
+            &mut bitsets,
+        );
+        close_coplanar_and_sky(tris, active_cells, row_words, &mut bitsets);
     }
 
     PvsData {
@@ -281,6 +292,7 @@ struct CellJob {
     cmin: [f32; 3],
     cmax: [f32; 3],
     viewpoints: Vec<[f32; 3]>,
+    single_pocket: bool,
 }
 
 struct TriProbeMeta {
@@ -288,7 +300,7 @@ struct TriProbeMeta {
     normal: [f32; 3],
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
-    probes: [[f32; 3]; 4],
+    probes: [[f32; 3]; 7],
     probe_count: usize,
 }
 
@@ -317,19 +329,24 @@ fn build_tri_meta(tri: &PvsTriInput) -> TriProbeMeta {
         ]
     };
 
-    let mut probes = [lift(centroid); 4];
+    let mut probes = [lift(centroid); 7];
     let e0 = sub3(b, a);
     let e1 = sub3(c, b);
     let e2 = sub3(a, c);
     let max_e2 = dot3(e0, e0).max(dot3(e1, e1)).max(dot3(e2, e2));
-    let probe_count = if max_e2 > 4.0 {
+    let mut probe_count = 1usize;
+    if tri.is_sky || max_e2 > 0.36 {
         for (k, &v) in tri.p.iter().enumerate() {
-            let inset = lerp3(v, centroid, 0.08);
-            probes[k + 1] = lift(inset);
+            probes[1 + k] = lift(lerp3(v, centroid, 0.08));
         }
-        4
-    } else {
-        1
+        probe_count = 4;
+    }
+    if tri.is_sky || max_e2 > 3.24 {
+        let mids = [lerp3(a, b, 0.5), lerp3(b, c, 0.5), lerp3(c, a, 0.5)];
+        for (k, m) in mids.into_iter().enumerate() {
+            probes[4 + k] = lift(lerp3(m, centroid, 0.06));
+        }
+        probe_count = 7;
     };
 
     TriProbeMeta {
@@ -361,31 +378,36 @@ fn collect_walkable_points(
             (a[2] + b[2] + c[2]) * (1.0 / 3.0),
         ];
 
-        let mut samples = Vec::with_capacity(10);
-        samples.push(centroid);
         let e0 = sub3(b, a);
         let e1 = sub3(c, b);
         let e2 = sub3(a, c);
         let max_edge = dot3(e0, e0).max(dot3(e1, e1)).max(dot3(e2, e2)).sqrt();
-        if max_edge > 1.2 {
-            samples.push(lerp3(a, centroid, 0.15));
-            samples.push(lerp3(b, centroid, 0.15));
-            samples.push(lerp3(c, centroid, 0.15));
-        }
-        if max_edge > 2.6 {
-            samples.push(lerp3(lerp3(a, b, 0.5), centroid, 0.1));
-            samples.push(lerp3(lerp3(b, c, 0.5), centroid, 0.1));
-            samples.push(lerp3(lerp3(c, a, 0.5), centroid, 0.1));
+        let n = ((max_edge / 1.2).ceil() as usize).clamp(1, 8);
+        let inv_n = 1.0 / n as f32;
+        let mut samples = Vec::with_capacity(1 + (n + 1) * (n + 2) / 2);
+        samples.push(centroid);
+        for i in 0..=n {
+            for j in 0..=(n - i) {
+                let w0 = i as f32 * inv_n;
+                let w1 = j as f32 * inv_n;
+                let w2 = 1.0 - w0 - w1;
+                let raw = [
+                    a[0] * w0 + b[0] * w1 + c[0] * w2,
+                    a[1] * w0 + b[1] * w1 + c[1] * w2,
+                    a[2] * w0 + b[2] * w1 + c[2] * w2,
+                ];
+                samples.push(lerp3(raw, centroid, 0.06));
+            }
         }
 
         for p in samples {
             let start = [p[0], p[1] + 0.05, p[2]];
             let ceil_h = bvh
-                .closest_hit_front(start, [0.0, 1.0, 0.0], 1e-4, 4.0)
+                .closest_hit_front(start, [0.0, 1.0, 0.0], 1e-4, 3.5)
                 .map(|(t, _)| t)
-                .unwrap_or(4.0);
+                .unwrap_or(3.5);
             let mut added = false;
-            for h in [0.35f32, 1.0, 1.65, 2.35, 2.9] {
+            for h in [0.45f32, 1.25, 2.05, 2.85] {
                 if h + 0.15 < ceil_h {
                     out.push([p[0], p[1] + h, p[2]]);
                     added = true;
@@ -407,9 +429,9 @@ fn select_cell_viewpoints(
     cmax: [f32; 3],
     max_vps: usize,
     bvh: &PvsBvh,
-) -> Vec<[f32; 3]> {
+) -> (Vec<[f32; 3]>, bool) {
     if pts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     let inv_x = 3.0 / (cmax[0] - cmin[0]).max(1e-4);
@@ -527,7 +549,7 @@ fn select_cell_viewpoints(
         chosen.push(cands[idx]);
     }
 
-    chosen
+    (chosen, comp_count <= 1)
 }
 
 fn mutual_los(bvh: &PvsBvh, a: [f32; 3], b: [f32; 3]) -> bool {
@@ -652,6 +674,160 @@ fn bake_single_cell(
     }
 }
 
+/// Merges visibility between immediate 3D neighbor cells only when at least one pair of
+/// viewpoints shares unobstructed mutual line of sight (covers cell borders without wall leaks).
+fn dilate_visible_neighbors(
+    jobs: &[CellJob],
+    cell_to_row: &[u32],
+    dims: [usize; 3],
+    row_words: usize,
+    bvh: &PvsBvh,
+    bitsets: &mut [u64],
+) {
+    let [dx, dy, dz] = dims;
+    let orig = bitsets.to_vec();
+    let flat = |x: usize, y: usize, z: usize| (y * dz + z) * dx + x;
+
+    for gy in 0..dy {
+        let ny0 = gy.saturating_sub(1);
+        let ny1 = (gy + 1).min(dy - 1);
+        for gz in 0..dz {
+            let nz0 = gz.saturating_sub(1);
+            let nz1 = (gz + 1).min(dz - 1);
+            for gx in 0..dx {
+                let row_a = cell_to_row[flat(gx, gy, gz)];
+                if row_a == PVS_EMPTY_CELL {
+                    continue;
+                }
+                let nx0 = gx.saturating_sub(1);
+                let nx1 = (gx + 1).min(dx - 1);
+                let a = row_a as usize;
+
+                for ny in ny0..=ny1 {
+                    for nz in nz0..=nz1 {
+                        for nx in nx0..=nx1 {
+                            let row_b = cell_to_row[flat(nx, ny, nz)];
+                            if row_b == PVS_EMPTY_CELL || row_b <= row_a {
+                                continue;
+                            }
+                            let b = row_b as usize;
+                            if cells_have_mutual_los(bvh, &jobs[a].viewpoints, &jobs[b].viewpoints) {
+                                let off_a = a * row_words;
+                                let off_b = b * row_words;
+                                if jobs[b].single_pocket {
+                                    for (dst, &src) in bitsets[off_a..off_a + row_words]
+                                        .iter_mut()
+                                        .zip(&orig[off_b..off_b + row_words])
+                                    {
+                                        *dst |= src;
+                                    }
+                                }
+                                if jobs[a].single_pocket {
+                                    for (dst, &src) in bitsets[off_b..off_b + row_words]
+                                        .iter_mut()
+                                        .zip(&orig[off_a..off_a + row_words])
+                                    {
+                                        *dst |= src;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cells_have_mutual_los(bvh: &PvsBvh, vps_a: &[[f32; 3]], vps_b: &[[f32; 3]]) -> bool {
+    for &va in vps_a {
+        for &vb in vps_b {
+            if mutual_los(bvh, va, vb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Closes 1-ring coplanar neighbors (split quads / slivers on the same plane without turning
+/// corners) and marks all sky triangles visible in any cell that already sees at least one.
+fn close_coplanar_and_sky(
+    tris: &[PvsTriInput],
+    active_cells: usize,
+    row_words: usize,
+    bitsets: &mut [u64],
+) {
+    let mut vert_to_tris: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for (tri_idx, tri) in tris.iter().enumerate() {
+        for p in tri.p {
+            let key = [
+                (p[0] * 500.0).round() as i32,
+                (p[1] * 500.0).round() as i32,
+                (p[2] * 500.0).round() as i32,
+            ];
+            vert_to_tris.entry(key).or_default().push(tri_idx);
+        }
+    }
+
+    let mut coplanar_adj: Vec<Vec<usize>> = vec![Vec::new(); tris.len()];
+    for group in vert_to_tris.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for (idx_a, &a) in group.iter().enumerate() {
+            let na = tris[a].normal;
+            for &b in &group[idx_a + 1..] {
+                if a == b {
+                    continue;
+                }
+                if dot3(na, tris[b].normal) > 0.985 {
+                    coplanar_adj[a].push(b);
+                    coplanar_adj[b].push(a);
+                }
+            }
+        }
+    }
+    for adj in &mut coplanar_adj {
+        adj.sort_unstable();
+        adj.dedup();
+    }
+
+    let sky_tris: Vec<usize> = tris
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.is_sky.then_some(i))
+        .collect();
+
+    let prev = bitsets.to_vec();
+    for row_idx in 0..active_cells {
+        let off = row_idx * row_words;
+        let src_row = &prev[off..off + row_words];
+        let dst_row = &mut bitsets[off..off + row_words];
+
+        for (word_idx, &word_val) in src_row.iter().enumerate() {
+            let mut bits = word_val;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let tri_idx = (word_idx << 6) + bit;
+                if tri_idx >= tris.len() {
+                    break;
+                }
+                for &nbr in &coplanar_adj[tri_idx] {
+                    set_bit(dst_row, nbr);
+                }
+            }
+        }
+
+        if !sky_tris.is_empty() && sky_tris.iter().any(|&i| get_bit(dst_row, i)) {
+            for &sky_idx in &sky_tris {
+                set_bit(dst_row, sky_idx);
+            }
+        }
+    }
+}
+
 #[inline]
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
@@ -738,7 +914,7 @@ impl PvsBvh {
             };
         }
 
-let tri_count = tris.len();
+        let tri_count = tris.len();
         let mut nodes = Vec::with_capacity(tri_count * 2);
         nodes.push(BvhNode {
             bmin: [0.0; 3],
@@ -1154,5 +1330,72 @@ mod tests {
 
         assert!(PvsData::is_tri_visible(row_left, 0), "left room floor must remain visible");
         assert!(PvsData::is_tri_visible(row_right, split), "right room floor must remain visible");
+    }
+
+    #[test]
+    fn neighbor_dilation_does_not_leak_across_solid_wall() {
+        let mut tris = Vec::new();
+        // Two adjacent rooms separated by a 0.2 m solid wall (immediate grid neighbors).
+        push_closed_room(&mut tris, 0.0, 3.0, 0.0, 3.5, 0.0, 3.0);
+        let split = tris.len();
+        push_closed_room(&mut tris, 3.2, 6.2, 0.0, 3.5, 0.0, 3.0);
+
+        let cfg = PvsConfig {
+            cell_size_xz: 3.0,
+            cell_size_y: 3.5,
+            local_margin: 0.0,
+            ..PvsConfig::default()
+        };
+        let pvs = bake_pvs(&tris, &[[1.5, 1.5, 1.5], [4.7, 1.5, 1.5]], cfg);
+        let row_a = pvs.row_for_pos([1.5, 1.5, 1.5]).expect("room A cell");
+        let row_b = pvs.row_for_pos([4.7, 1.5, 1.5]).expect("room B cell");
+
+        for i in 0..split {
+            assert!(!PvsData::is_tri_visible(row_b, i), "room B leaked tri {i}");
+        }
+        for i in split..tris.len() {
+            assert!(!PvsData::is_tri_visible(row_a, i), "room A leaked tri {i}");
+        }
+    }
+
+    #[test]
+    fn coplanar_and_sky_closure_prevent_partial_holes() {
+        let tris = vec![
+            // Coplanar wall quad on z = -5 (normal +Z)
+            PvsTriInput {
+                p: [[0.0, 0.0, -5.0], [4.0, 0.0, -5.0], [4.0, 4.0, -5.0]],
+                normal: [0.0, 0.0, 1.0],
+                is_sky: false,
+            },
+            PvsTriInput {
+                p: [[0.0, 0.0, -5.0], [4.0, 4.0, -5.0], [0.0, 4.0, -5.0]],
+                normal: [0.0, 0.0, 1.0],
+                is_sky: false,
+            },
+            // Perpendicular wall sharing vertex (0, 0, -5) (normal +X)
+            PvsTriInput {
+                p: [[0.0, 0.0, -5.0], [0.0, 4.0, -5.0], [0.0, 4.0, 0.0]],
+                normal: [1.0, 0.0, 0.0],
+                is_sky: false,
+            },
+            // Two sky triangles
+            PvsTriInput {
+                p: [[0.0, 6.0, -5.0], [4.0, 6.0, -5.0], [4.0, 6.0, 0.0]],
+                normal: [0.0, -1.0, 0.0],
+                is_sky: true,
+            },
+            PvsTriInput {
+                p: [[10.0, 6.0, -5.0], [14.0, 6.0, -5.0], [14.0, 6.0, 0.0]],
+                normal: [0.0, -1.0, 0.0],
+                is_sky: true,
+            },
+        ];
+
+        // Row 0 sees tri #0 + sky #3; Row 1 sees only tri #0 (indoor, no sky).
+        let mut bitsets = vec![0b01001, 0b00001];
+        close_coplanar_and_sky(&tris, 2, 1, &mut bitsets);
+
+        assert_eq!(bitsets[0], 0b11011, "must close coplanar quad + all sky without turning corner");
+        assert_eq!(bitsets[1], 0b00011, "indoor row must close coplanar quad without pulling in sky");
     }
 }

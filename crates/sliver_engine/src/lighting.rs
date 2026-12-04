@@ -355,27 +355,21 @@ impl SceneLighting {
             return;
         }
 
-        if self.lightmap.is_some() {
-            if let Some(lm) = self.lightmap.as_mut() {
-                for &idx in &self.lm_point_dirty {
-                    let i = idx as usize;
-                    lm.luxels[i] = self.static_luxels[i];
-                    self.lm_point_accum[i] = [0.0; 3];
-                    self.lm_point_flags[i] = 0;
-                }
-                self.lm_point_dirty.clear();
+        if let Some(lm) = self.lightmap.as_mut() {
+            let (lm_w, lm_h) = (lm.width, lm.height);
+            for &idx in &self.lm_point_dirty {
+                let i = idx as usize;
+                lm.luxels[i] = self.static_luxels[i];
+                self.lm_point_accum[i] = [0.0; 3];
+                self.lm_point_flags[i] = 0;
             }
+            self.lm_point_dirty.clear();
 
             if !self.point_lights.is_empty() && self.lm_point_accum.is_empty() {
                 let len = self.static_luxels.len();
                 self.lm_point_accum.resize(len, [0.0; 3]);
                 self.lm_point_flags.resize(len, 0);
             }
-
-            let (lm_w, lm_h) = {
-                let lm = self.lightmap.as_ref().unwrap();
-                (lm.width, lm.height)
-            };
 
             let mut old_cached = std::mem::take(&mut self.cached_points);
             let mut new_cached = Vec::with_capacity(self.point_lights.len());
@@ -490,12 +484,10 @@ impl SceneLighting {
                 }
             }
 
-            if let Some(lm) = self.lightmap.as_mut() {
-                for &idx in &self.lm_point_dirty {
-                    let i = idx as usize;
-                    lm.luxels[i] =
-                        add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
-                }
+            for &idx in &self.lm_point_dirty {
+                let i = idx as usize;
+                lm.luxels[i] =
+                    add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
             }
 
             self.cached_points = new_cached;
@@ -1317,270 +1309,6 @@ fn build_bvh_from_tris(tris: &[Tri]) -> Bvh {
         }
     }
     Bvh::build(bvh_tris)
-}
-
-/// Pulls a vertex sample position slightly toward its triangle centroid so floor/wall seam
-/// vertices stay strictly inside their own room/sector during shadow and binding raycasts.
-#[inline]
-fn inset_sample_pos(v: Vec3, centroid: Vec3) -> [f32; 3] {
-    let to_c = centroid - v;
-    let dist = to_c.len();
-    if dist <= 1e-5 {
-        return [v.x, v.y, v.z];
-    }
-    let shift = 0.035f32.min(dist * 0.35);
-    let p = v + to_c * (shift / dist);
-    [p.x, p.y, p.z]
-}
-
-const COPLANAR_LOS_LIFT: f32 = 0.03;
-
-/// Averages `static_rgb` across coplanar triangles sharing the same world vertex when their
-/// inset sample points have clear line of sight, removing diagonal Gouraud seams without leaks.
-fn weld_coplanar_baked_lighting(
-    render_tris: &[Tri],
-    bake_verts: &[VertexInput],
-    bvh: &Bvh,
-    baked_flat: &mut [BakedVertex],
-) {
-    use std::collections::HashMap;
-
-    let mut groups: HashMap<([i32; 3], [i32; 3]), Vec<usize>> =
-        HashMap::with_capacity(baked_flat.len() / 2);
-
-    for (tri_idx, tri) in render_tris.iter().enumerate() {
-        if tri.tex_id == SKY_TEX {
-            continue;
-        }
-        let n = tri.normal();
-        let nk = [
-            (n.x * 100.0).round() as i32,
-            (n.y * 100.0).round() as i32,
-            (n.z * 100.0).round() as i32,
-        ];
-        let base = tri_idx * 3;
-        for (k, p) in [tri.p0, tri.p1, tri.p2].into_iter().enumerate() {
-            let pk = [
-                (p.x * 1000.0).round() as i32,
-                (p.y * 1000.0).round() as i32,
-                (p.z * 1000.0).round() as i32,
-            ];
-            groups.entry((pk, nk)).or_default().push(base + k);
-        }
-    }
-
-    let orig_rgb: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
-
-    for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
-        let lifted: Vec<[f32; 3]> = indices
-            .iter()
-            .map(|&idx| {
-                let v = bake_verts[idx];
-                [
-                    v.pos[0] + v.normal[0] * COPLANAR_LOS_LIFT,
-                    v.pos[1] + v.normal[1] * COPLANAR_LOS_LIFT,
-                    v.pos[2] + v.normal[2] * COPLANAR_LOS_LIFT,
-                ]
-            })
-            .collect();
-
-        for (a_i, &idx_a) in indices.iter().enumerate() {
-            let mut sum = orig_rgb[idx_a];
-            let mut count = 1u32;
-            let pa = lifted[a_i];
-            for (b_i, &idx_b) in indices.iter().enumerate() {
-                if a_i == b_i {
-                    continue;
-                }
-                if bvh.has_line_of_sight(pa, lifted[b_i]) {
-                    let c = orig_rgb[idx_b];
-                    sum[0] += c[0];
-                    sum[1] += c[1];
-                    sum[2] += c[2];
-                    count += 1;
-                }
-            }
-            if count > 1 {
-                let inv = 1.0 / (count as f32);
-                baked_flat[idx_a].static_rgb = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
-            }
-        }
-    }
-}
-
-/// One gentle relaxation pass inside each triangle before re-welding coplanar vertices,
-/// rounding off sharp Gouraud Mach-band creases on coarse floor and wall triangles.
-fn smooth_coplanar_baked_lighting(render_tris: &[Tri], baked_flat: &mut [BakedVertex]) {
-    const ALPHA: f32 = 0.28;
-    let orig: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
-    for (tri_idx, tri) in render_tris.iter().enumerate() {
-        if tri.tex_id == SKY_TEX {
-            continue;
-        }
-        let base = tri_idx * 3;
-        let c = [orig[base], orig[base + 1], orig[base + 2]];
-        for k in 0..3 {
-            let a = c[(k + 1) % 3];
-            let b = c[(k + 2) % 3];
-            let avg = [
-                (a[0] + b[0]) * 0.5,
-                (a[1] + b[1]) * 0.5,
-                (a[2] + b[2]) * 0.5,
-            ];
-            let dst = &mut baked_flat[base + k].static_rgb;
-            dst[0] = c[k][0] * (1.0 - ALPHA) + avg[0] * ALPHA;
-            dst[1] = c[k][1] * (1.0 - ALPHA) + avg[1] * ALPHA;
-            dst[2] = c[k][2] * (1.0 - ALPHA) + avg[2] * ALPHA;
-        }
-    }
-}
-
-/// Matches T-junction vertices lying on the interior of a coplanar neighbor edge to that edge's
-/// linear Gouraud interpolation, removing straight floor/wall seams across BSP/subdiv splits.
-fn snap_tjunction_baked_lighting(
-    render_tris: &[Tri],
-    bake_verts: &[VertexInput],
-    bvh: &Bvh,
-    baked_flat: &mut [BakedVertex],
-) {
-    use std::collections::HashMap;
-
-    struct PlaneVert {
-        idx: usize,
-        pos: Vec3,
-        lifted: [f32; 3],
-    }
-
-    const CELL_INV: f32 = 0.5;
-    const EDGE_TOL_SQ: f32 = 0.015 * 0.015;
-    const PAD: f32 = 0.02;
-
-    let mut planes: HashMap<([i32; 3], i32), Vec<usize>> = HashMap::new();
-    for (tri_idx, tri) in render_tris.iter().enumerate() {
-        if tri.tex_id == SKY_TEX {
-            continue;
-        }
-        let n = tri.normal();
-        let nk = [
-            (n.x * 100.0).round() as i32,
-            (n.y * 100.0).round() as i32,
-            (n.z * 100.0).round() as i32,
-        ];
-        let dk = (n.dot(tri.p0) * 100.0).round() as i32;
-        planes.entry((nk, dk)).or_default().push(tri_idx);
-    }
-
-    let mut cell_map: HashMap<[i32; 3], Vec<PlaneVert>> = HashMap::new();
-
-    for _ in 0..2 {
-        let snapshot: Vec<[f32; 3]> = baked_flat.iter().map(|b| b.static_rgb).collect();
-        let mut accum = vec![[0.0f32; 3]; baked_flat.len()];
-        let mut counts = vec![0u32; baked_flat.len()];
-
-        for tri_indices in planes.values() {
-            if tri_indices.len() < 2 {
-                continue;
-            }
-            cell_map.clear();
-            for &tri_idx in tri_indices {
-                let tri = &render_tris[tri_idx];
-                let base = tri_idx * 3;
-                for (k, pos) in [tri.p0, tri.p1, tri.p2].into_iter().enumerate() {
-                    let idx = base + k;
-                    let bv = bake_verts[idx];
-                    let lifted = [
-                        bv.pos[0] + bv.normal[0] * COPLANAR_LOS_LIFT,
-                        bv.pos[1] + bv.normal[1] * COPLANAR_LOS_LIFT,
-                        bv.pos[2] + bv.normal[2] * COPLANAR_LOS_LIFT,
-                    ];
-                    let cell = [
-                        (pos.x * CELL_INV).floor() as i32,
-                        (pos.y * CELL_INV).floor() as i32,
-                        (pos.z * CELL_INV).floor() as i32,
-                    ];
-                    cell_map
-                        .entry(cell)
-                        .or_default()
-                        .push(PlaneVert { idx, pos, lifted });
-                }
-            }
-
-            for &tri_idx in tri_indices {
-                let tri = &render_tris[tri_idx];
-                let n = tri.normal();
-                let centroid = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
-                let base = tri_idx * 3;
-                let pts = [tri.p0, tri.p1, tri.p2];
-
-                for (e0, e1) in [(0usize, 1usize), (1, 2), (2, 0)] {
-                    let pa = pts[e0];
-                    let pb = pts[e1];
-                    let ab = pb - pa;
-                    let len2 = ab.dot(ab);
-                    if len2 < 1e-4 {
-                        continue;
-                    }
-                    let rgb_a = snapshot[base + e0];
-                    let rgb_b = snapshot[base + e1];
-
-                    let min_x = ((pa.x.min(pb.x) - PAD) * CELL_INV).floor() as i32;
-                    let max_x = ((pa.x.max(pb.x) + PAD) * CELL_INV).floor() as i32;
-                    let min_y = ((pa.y.min(pb.y) - PAD) * CELL_INV).floor() as i32;
-                    let max_y = ((pa.y.max(pb.y) + PAD) * CELL_INV).floor() as i32;
-                    let min_z = ((pa.z.min(pb.z) - PAD) * CELL_INV).floor() as i32;
-                    let max_z = ((pa.z.max(pb.z) + PAD) * CELL_INV).floor() as i32;
-
-                    for cx in min_x..=max_x {
-                        for cy in min_y..=max_y {
-                            for cz in min_z..=max_z {
-                                let Some(verts) = cell_map.get(&[cx, cy, cz]) else {
-                                    continue;
-                                };
-                                for v in verts {
-                                    if (base..base + 3).contains(&v.idx) {
-                                        continue;
-                                    }
-                                    let t = (v.pos - pa).dot(ab) / len2;
-                                    if !(0.02..=0.98).contains(&t) {
-                                        continue;
-                                    }
-                                    let proj = pa + ab * t;
-                                    let d = v.pos - proj;
-                                    if d.dot(d) > EDGE_TOL_SQ {
-                                        continue;
-                                    }
-                                    let proj_in = inset_sample_pos(proj, centroid);
-                                    let lifted_proj = [
-                                        proj_in[0] + n.x * COPLANAR_LOS_LIFT,
-                                        proj_in[1] + n.y * COPLANAR_LOS_LIFT,
-                                        proj_in[2] + n.z * COPLANAR_LOS_LIFT,
-                                    ];
-                                    if !bvh.has_line_of_sight(v.lifted, lifted_proj) {
-                                        continue;
-                                    }
-                                    let inv_t = 1.0 - t;
-                                    accum[v.idx][0] += rgb_a[0] * inv_t + rgb_b[0] * t;
-                                    accum[v.idx][1] += rgb_a[1] * inv_t + rgb_b[1] * t;
-                                    accum[v.idx][2] += rgb_a[2] * inv_t + rgb_b[2] * t;
-                                    counts[v.idx] += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for (dst, (sum, &cnt)) in baked_flat.iter_mut().zip(accum.iter().zip(counts.iter())) {
-            if cnt > 0 {
-                let inv = 1.0 / (cnt as f32);
-                dst.static_rgb = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
-            }
-        }
-    }
 }
 
 fn build_sky_bvh_from_tris(tris: &[Tri]) -> Option<Bvh> {

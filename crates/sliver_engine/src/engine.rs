@@ -634,7 +634,7 @@ impl Engine {
         let flashlight = self
             .cfg
             .vertex_lighting
-            .then(|| self.lighting.as_ref())
+            .then_some(self.lighting.as_ref())
             .flatten()
             .filter(|l| l.lightmap.is_some() && l.flashlight_on)
             .map(|l| {
