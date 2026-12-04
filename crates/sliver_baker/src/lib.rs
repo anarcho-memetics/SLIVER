@@ -12,3 +12,5 @@ pub mod seeder;
 pub mod slvg;
 pub mod subdivide;
 pub mod weights;
+pub mod lightmap;
+pub mod pvs;

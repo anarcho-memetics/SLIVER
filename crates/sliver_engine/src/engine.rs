@@ -1,7 +1,7 @@
 use crate::controller::{WalkConfig, Walker};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::raster::{Camera, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
 use crate::raycast;
 use crate::scene::{
     Texture, Tri, build_demo_room, build_playground, build_spinner, load_obj, tag_slivers,
@@ -10,6 +10,7 @@ use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
 use crate::wad;
+use sliver_baker::pvs::PvsData;
 use sliver_math::{Bvh, Vec3};
 use std::path::Path;
 use std::time::Instant;
@@ -148,6 +149,8 @@ pub struct Engine {
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
     lighting: Option<SceneLighting>,
+    pvs: Option<PvsData>,
+    pvs_enabled: bool,
     is_external_map: bool,
     thresh_idx: usize,
     sliver_count: usize,
@@ -190,6 +193,8 @@ impl Engine {
         let collision_tris = scene.collision_tris;
         let mut world_tris = scene.world_tris;
         let lighting = scene.lighting;
+        let pvs = scene.pvs;
+        let pvs_enabled = pvs.is_some();
 
         let thresh_idx = 2usize; // default threshold: 12 deg
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
@@ -230,6 +235,8 @@ impl Engine {
             world_bvh,
             world_textures: scene.textures,
             lighting,
+            pvs,
+            pvs_enabled,
             is_external_map: scene.is_external_map,
             thresh_idx,
             sliver_count,
@@ -328,6 +335,8 @@ impl Engine {
         );
         self.world_tris = baked_tris;
         self.lighting = Some(lighting);
+        self.pvs = None;
+        self.pvs_enabled = false;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
@@ -347,6 +356,13 @@ impl Engine {
             self.cfg.vertex_lighting = !self.cfg.vertex_lighting;
         }
         self.cfg.vertex_lighting
+    }
+
+    pub fn toggle_pvs(&mut self) -> bool {
+        if self.pvs.is_some() {
+            self.pvs_enabled = !self.pvs_enabled;
+        }
+        self.pvs_enabled
     }
 
     pub fn toggle_flashlight(&mut self) -> bool {
@@ -613,6 +629,26 @@ impl Engine {
         };
 
         // 2) Clear + rasterize (mono or SBS).
+        let lightmap = self.lighting.as_ref().and_then(|l| l.lightmap.as_ref());
+        let active_pvs = self.pvs.as_ref().filter(|_| self.pvs_enabled);
+        let flashlight = self
+            .cfg
+            .vertex_lighting
+            .then(|| self.lighting.as_ref())
+            .flatten()
+            .filter(|l| l.lightmap.is_some() && l.flashlight_on)
+            .map(|l| {
+               let p = &l.flashlight_profile;
+                FlashlightSpec {
+                    range: p.range,
+                    falloff_k: p.falloff_k,
+                    f_range: p.f_range,
+                    cos_outer: p.cos_outer,
+                    cos_inner: p.cos_inner,
+                    color: p.color,
+                    intensity: p.intensity,
+                }
+            });
         let (clear_ms, rast_ms, drawn) = if self.stereo.enabled {
             let t_rast = Instant::now();
             let w = self.fb.width;
@@ -626,6 +662,9 @@ impl Engine {
                     world_bvh: Some(&self.world_bvh),
                     extra_tris,
                     textures: &self.world_textures,
+                    lightmap,
+                    pvs: active_pvs,
+                    flashlight,
                     cam: &render_cam,
                     cfg: &self.cfg,
                 },
@@ -634,14 +673,17 @@ impl Engine {
             (0.0, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)
         } else {
             let t_clear = Instant::now();
-            self.fb.clear(self.cfg.fog_color);
+            self.fb.clear_deferred(self.cfg.fog_color);
             let clear_ms = t_clear.elapsed().as_secs_f32() * 1000.0;
 
             let t_rast = Instant::now();
-            let mut drawn = self.fb.draw_triangles_bvh(
+            self.fb.set_flashlight(flashlight);
+            let mut drawn = self.fb.draw_triangles_bvh_lightmapped_pvs(
                 &self.world_tris,
-                &self.world_bvh,
+                Some(&self.world_bvh),
                 &self.world_textures,
+                lightmap,
+                active_pvs,
                 &render_cam,
                 &self.cfg,
             );

@@ -1,5 +1,7 @@
-use crate::raster::{Camera, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
 use crate::scene::{Texture, Tri};
+use sliver_baker::lightmap::LightmapAtlas;
+use sliver_baker::pvs::PvsData;
 use sliver_math::Bvh;
 
 const INVALID_PX: u32 = u32::MAX;
@@ -59,6 +61,9 @@ pub struct StereoScene<'a> {
     pub world_bvh: Option<&'a Bvh>,
     pub extra_tris: &'a [Tri],
     pub textures: &'a [Texture],
+    pub lightmap: Option<&'a LightmapAtlas>,
+    pub pvs: Option<&'a PvsData>,
+    pub flashlight: Option<FlashlightSpec>,
     pub cam: &'a Camera,
     pub cfg: &'a RenderConfig,
 }
@@ -143,18 +148,17 @@ impl StereoRenderer {
                 near: scene.cam.near,
             };
 
-            eye_fb.clear(scene.cfg.fog_color);
-            total_drawn += if let Some(bvh) = scene.world_bvh {
-                eye_fb.draw_triangles_bvh(
-                    scene.world_tris,
-                    bvh,
-                    scene.textures,
-                    &eye_cam,
-                    scene.cfg,
-                )
-            } else {
-                eye_fb.draw_triangles(scene.world_tris, scene.textures, &eye_cam, scene.cfg)
-            };
+            eye_fb.set_flashlight(scene.flashlight);
+            eye_fb.clear_deferred(scene.cfg.fog_color);
+            total_drawn += eye_fb.draw_triangles_bvh_lightmapped_pvs(
+                scene.world_tris,
+                scene.world_bvh,
+                scene.textures,
+                scene.lightmap,
+                scene.pvs,
+                &eye_cam,
+                scene.cfg,
+            );
             if !scene.extra_tris.is_empty() {
                 total_drawn += eye_fb.draw_triangles(scene.extra_tris, &[], &eye_cam, scene.cfg);
             }
@@ -351,8 +355,11 @@ mod tests {
                 world_bvh: None,
                 extra_tris: &[],
                 textures: &[],
+                lightmap: None,
+                flashlight: None,
                 cam: &cam,
                 cfg: &cfg,
+                pvs: None,
             },
             &stereo,
         );
@@ -391,8 +398,11 @@ mod tests {
                 world_bvh: None,
                 extra_tris: &[],
                 textures: &[],
+                lightmap: None,
+                flashlight: None,
                 cam: &cam,
                 cfg: &cfg,
+                pvs: None,
             },
             &stereo,
         );

@@ -56,6 +56,25 @@ fn run() -> Result<(), String> {
         baked.world_tris.len(),
         baked.textures.len()
     );
+
+    if let Some(pvs) = baked.pvs.as_ref() {
+        let pct = if baked.world_tris.is_empty() {
+            0.0
+        } else {
+            pvs.avg_visible_tris() * 100.0 / baked.world_tris.len() as f32
+        };
+        println!(
+            "  pvs:  {} active cells ({}x{}x{}) | avg {:.0}/{} visible tris ({:.1}%)",
+            pvs.active_cells,
+            pvs.dims[0],
+            pvs.dims[1],
+            pvs.dims[2],
+            pvs.avg_visible_tris(),
+            baked.world_tris.len(),
+            pct
+        );
+    }
+
     println!("  time: bake {bake_ms:.1} ms | save {enc_ms:.1} ms | verify-load {load_ms:.1} ms");
     for (tag, body) in archive.chunks() {
         let name = std::str::from_utf8(tag).unwrap_or("????");

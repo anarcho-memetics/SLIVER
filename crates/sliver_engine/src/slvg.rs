@@ -5,11 +5,13 @@ use crate::controller::WalkConfig;
 use crate::engine::World;
 use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints};
 use crate::motion::ContactResponse;
-use crate::scene::{Texture, Tri};
+use crate::scene::{SKY_TEX, Texture, Tri};
+use sliver_baker::pvs::{PvsConfig, PvsData, PvsTriInput, bake_pvs};
 use sliver_baker::slvg::{
-    CHUNK_BAKE, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_META, CHUNK_TEXS, SlvgArchive,
-    SlvgArchiveWriter, SlvgError, SlvgReader, SlvgWriter, decode_baked_tris, decode_light_graph,
-    encode_baked_tris, encode_light_graph,
+    CHUNK_BAKE, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_LMAP, CHUNK_META, CHUNK_PVS, CHUNK_TEXS,
+    SlvgArchive, SlvgArchiveWriter, SlvgError, SlvgReader, SlvgWriter, decode_baked_tris,
+    decode_light_graph, decode_lightmap, decode_pvs, encode_baked_tris, encode_light_graph,
+    encode_lightmap, encode_pvs,
 };
 use sliver_math::Vec3;
 use std::path::Path;
@@ -28,6 +30,7 @@ pub struct BakedScene {
     pub eye_height: f32,
     pub walk_cfg: WalkConfig,
     pub lighting: Option<SceneLighting>,
+    pub pvs: Option<PvsData>,
 }
 
 impl BakedScene {
@@ -42,7 +45,7 @@ impl BakedScene {
                 &lights,
                 &seeds,
                 0.06,
-                2.0,
+                6.0,
                 false,
             );
             (rt, Some(st))
@@ -54,13 +57,38 @@ impl BakedScene {
                 &lights,
                 &seeds,
                 0.04,
-                2.4,
+                8.0,
                 true,
             );
             (rt, Some(st))
         } else {
             (collision_tris.clone(), None)
         };
+
+        let pvs = lighting.as_ref().map(|st| {
+            let mut pvs_seeds = Vec::with_capacity(st.graph.num_nodes() + 1);
+            let eye_y = world.body_start.y + (world.eye_height - world.walk_cfg.radius);
+            pvs_seeds.push([world.body_start.x, eye_y, world.body_start.z]);
+            for i in 0..st.graph.num_nodes() {
+                pvs_seeds.push([st.graph.pos_x[i], st.graph.pos_y[i], st.graph.pos_z[i]]);
+            }
+            let pvs_tris: Vec<PvsTriInput> = world_tris
+                .iter()
+                .map(|t| {
+                    let n = t.normal();
+                    PvsTriInput {
+                        p: [
+                            [t.p0.x, t.p0.y, t.p0.z],
+                            [t.p1.x, t.p1.y, t.p1.z],
+                            [t.p2.x, t.p2.y, t.p2.z],
+                        ],
+                        normal: [n.x, n.y, n.z],
+                        is_sky: t.tex_id == SKY_TEX,
+                    }
+                })
+                .collect();
+            bake_pvs(&pvs_tris, &pvs_seeds, PvsConfig::default())
+        });
 
         Self {
             name: world.name,
@@ -75,6 +103,7 @@ impl BakedScene {
             eye_height: world.eye_height,
             walk_cfg: world.walk_cfg,
             lighting,
+            pvs,
         }
     }
 }
@@ -92,6 +121,14 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
         let bake = encode_baked_tris(lighting.baked_tris(), lighting.graph.num_nodes())?;
         aw.push_chunk(CHUNK_LGPH, &lgph)?;
         aw.push_chunk(CHUNK_BAKE, &bake)?;
+        if let Some(lm) = lighting.lightmap.as_ref() {
+            let lmap = encode_lightmap(lm)?;
+            aw.push_chunk(CHUNK_LMAP, &lmap)?;
+        }
+    }
+    if let Some(pvs) = scene.pvs.as_ref() {
+        let pvs_bytes = encode_pvs(pvs)?;
+        aw.push_chunk(CHUNK_PVS, &pvs_bytes)?;
     }
 
     Ok(aw.finish())
@@ -110,18 +147,31 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
 
     let mut world_tris = decode_render_tris(archive.require_chunk(CHUNK_GEOM)?)?;
     let collision_tris = decode_collision_tris(archive.require_chunk(CHUNK_COLL)?)?;
-
+    let lightmap = match archive.chunk(CHUNK_LMAP) {
+        Some(lmap_bytes) => Some(decode_lightmap(lmap_bytes)?),
+        None => None,
+    };
     let lighting = match (archive.chunk(CHUNK_LGPH), archive.chunk(CHUNK_BAKE)) {
         (Some(lgph_bytes), Some(bake_bytes)) => {
             let graph = decode_light_graph(lgph_bytes)?;
             let baked_tris = decode_baked_tris(bake_bytes, graph.num_nodes())?;
-            let state = SceneLighting::from_baked(&mut world_tris, graph, baked_tris)
+            let state = SceneLighting::from_baked(&mut world_tris, graph, baked_tris, lightmap)
                 .map_err(SlvgError::InvalidData)?;
             Some(state)
         }
         (None, None) => None,
         (Some(_), None) => return Err(SlvgError::MissingChunk(CHUNK_BAKE)),
         (None, Some(_)) => return Err(SlvgError::MissingChunk(CHUNK_LGPH)),
+    };
+    let pvs = match archive.chunk(CHUNK_PVS) {
+        Some(pvs_bytes) => {
+            let decoded = decode_pvs(pvs_bytes)?;
+            if decoded.tri_count as usize != world_tris.len() {
+                return Err(SlvgError::InvalidData("PVS tri_count does not match GEOM"));
+            }
+            Some(decoded)
+        }
+        None => None,
     };
 
     Ok(BakedScene {
@@ -137,6 +187,7 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         eye_height: meta.eye_height,
         walk_cfg: meta.walk_cfg,
         lighting,
+        pvs,
     })
 }
 
@@ -388,6 +439,7 @@ fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
             uv0,
             uv1,
             uv2,
+            lm_uv: [[-1.0, -1.0]; 3],
             color: [c[0], c[1], c[2]],
             vlight: [
                 [vl[0], vl[1], vl[2]],

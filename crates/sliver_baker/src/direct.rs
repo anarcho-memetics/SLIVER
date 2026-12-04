@@ -154,10 +154,24 @@ pub fn quantize_light_u8(compressed: f32) -> u8 {
 
 const LIGHT_SOFT_RADIUS: f32 = 0.65;
 
-struct PreparedLight<'a> {
-    light: &'a StaticLight,
-    samples: [[f32; 3]; 5],
-    sample_count: usize,
+pub(crate) struct PreparedLight<'a> {
+    pub(crate) light: &'a StaticLight,
+    pub(crate) samples: [[f32; 3]; 5],
+    pub(crate) sample_count: usize,
+}
+
+pub(crate) fn prepare_lights<'a>(lights: &'a [StaticLight], bvh: &Bvh) -> Vec<PreparedLight<'a>> {
+    lights
+        .iter()
+        .map(|light| {
+            let (samples, sample_count) = build_light_samples(light, bvh);
+            PreparedLight {
+                light,
+                samples,
+                sample_count,
+            }
+        })
+        .collect()
 }
 
 /// Precomputes up to 5 shadow sample points (center + 4 horizontal offsets) around a static light,
@@ -481,17 +495,7 @@ pub fn bake_single_vertex(
     vertex: VertexInput,
     config: BakeConfig,
 ) -> BakedVertex {
-    let prepared: Vec<PreparedLight<'_>> = lights
-        .iter()
-        .map(|light| {
-            let (samples, sample_count) = build_light_samples(light, bvh);
-            PreparedLight {
-                light,
-                samples,
-                sample_count,
-            }
-        })
-        .collect();
+    let prepared = prepare_lights(lights, bvh);
     bake_single_vertex_prepared(graph, indirect_rgb, bvh, sky_bvh, &prepared, vertex, config)
 }
 
@@ -505,12 +509,55 @@ fn bake_single_vertex_prepared(
     config: BakeConfig,
 ) -> BakedVertex {
     let binding = compute_vertex_binding(graph, bvh, vertex.pos, vertex.normal, config.ray_bias);
+    let static_rgb = eval_point_with_binding(
+        &binding,
+        indirect_rgb,
+        bvh,
+        sky_bvh,
+        lights,
+        vertex.pos,
+        vertex.normal,
+        config,
+    );
+    BakedVertex {
+        static_rgb,
+        binding,
+        upward_facing: vertex.normal[1] >= 0.7,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_point_static_rgb(
+    graph: &LightGraph,
+    indirect_rgb: [&[f32]; 3],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[PreparedLight<'_>],
+    pos: [f32; 3],
+    normal: [f32; 3],
+    config: BakeConfig,
+) -> [f32; 3] {
+    let binding = compute_vertex_binding(graph, bvh, pos, normal, config.ray_bias);
+    eval_point_with_binding(&binding, indirect_rgb, bvh, sky_bvh, lights, pos, normal, config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_point_with_binding(
+    binding: &VertexBinding,
+    indirect_rgb: [&[f32]; 3],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[PreparedLight<'_>],
+    pos: [f32; 3],
+    normal: [f32; 3],
+    config: BakeConfig,
+) -> [f32; 3] {
     let indirect = binding.sample_rgb(indirect_rgb[0], indirect_rgb[1], indirect_rgb[2]);
 
     let ray_origin = [
-        vertex.pos[0] + vertex.normal[0] * config.ray_bias,
-        vertex.pos[1] + vertex.normal[1] * config.ray_bias,
-        vertex.pos[2] + vertex.normal[2] * config.ray_bias,
+        pos[0] + normal[0] * config.ray_bias,
+        pos[1] + normal[1] * config.ray_bias,
+        pos[2] + normal[2] * config.ray_bias,
     ];
 
     let mut direct_sum = [0.0f32; 3];
@@ -519,30 +566,26 @@ fn bake_single_vertex_prepared(
             prep.light,
             Some(&prep.samples[..prep.sample_count]),
             bvh,
-            vertex.pos,
+            pos,
             ray_origin,
-            Some(vertex.normal),
+            Some(normal),
         );
         direct_sum[0] += rgb[0];
         direct_sum[1] += rgb[1];
         direct_sum[2] += rgb[2];
     }
     if let Some(sun) = config.sun.as_ref() {
-        let (rgb, _, _) = eval_sun_light(sun, bvh, sky_bvh, ray_origin, Some(vertex.normal));
+        let (rgb, _, _) = eval_sun_light(sun, bvh, sky_bvh, ray_origin, Some(normal));
         direct_sum[0] += rgb[0];
         direct_sum[1] += rgb[1];
         direct_sum[2] += rgb[2];
     }
 
-    BakedVertex {
-        static_rgb: [
-            direct_sum[0] + indirect[0],
-            direct_sum[1] + indirect[1],
-            direct_sum[2] + indirect[2],
-        ],
-        binding,
-        upward_facing: vertex.normal[1] >= 0.7,
-    }
+    [
+        direct_sum[0] + indirect[0],
+        direct_sum[1] + indirect[1],
+        direct_sum[2] + indirect[2],
+    ]
 }
 
 /// Bakes static vertex lighting in parallel across CPU cores using `std::thread::scope`.
@@ -572,17 +615,7 @@ pub fn bake_vertices_parallel(
     }
     let ind = [ind_r.as_slice(), ind_g.as_slice(), ind_b.as_slice()];
 
-    let prepared: Vec<PreparedLight<'_>> = lights
-        .iter()
-        .map(|light| {
-            let (samples, sample_count) = build_light_samples(light, bvh);
-            PreparedLight {
-                light,
-                samples,
-                sample_count,
-            }
-        })
-        .collect();
+    let prepared = prepare_lights(lights, bvh);
     let prepared_ref = prepared.as_slice();
 
     let threads = std::thread::available_parallelism()
