@@ -65,6 +65,28 @@ fn deepest_contact_indexed(
     best
 }
 
+/// Deepest overlapping triangle among BVH candidates plus a small slice of dynamic triangles.
+/// Dynamic triangles use indices `tris.len() + j` for deterministic tie-breaking.
+fn deepest_contact_indexed_extra(
+    tris: &[Tri],
+    candidates: &[u32],
+    extra_tris: &[Tri],
+    center: Vec3,
+    radius: f32,
+) -> Option<(usize, SphereContact)> {
+    let mut best = deepest_contact_indexed(tris, candidates, center, radius);
+    let base = tris.len();
+    for (j, t) in extra_tris.iter().enumerate() {
+        let i = base + j;
+        if let Some(c) = sphere_triangle(center, radius, t.p0, t.p1, t.p2)
+            && best.is_none_or(|(bi, b)| c.depth > b.depth || (c.depth == b.depth && i < bi))
+        {
+            best = Some((i, c));
+        }
+    }
+    best
+}
+
 fn record(out: &mut Vec<Contact>, tri: usize, c: &SphereContact, vel: Vec3) {
     let vn = vel.dot(c.normal);
     let contact = Contact {
@@ -144,6 +166,24 @@ pub fn move_sphere_bvh(
     prev: &[Contact],
     out: &mut Vec<Contact>,
 ) -> Vec3 {
+    move_sphere_bvh_extra(tris, bvh, &[], cand_buf, pos, radius, vel, dt, prev, out)
+}
+
+/// Moves a sphere by `vel * dt` against static BVH triangles plus dynamic `extra_tris`.
+/// Reuses `cand_buf` for zero heap allocations per call.
+#[allow(clippy::too_many_arguments)]
+pub fn move_sphere_bvh_extra(
+    tris: &[Tri],
+    bvh: &Bvh,
+    extra_tris: &[Tri],
+    cand_buf: &mut Vec<u32>,
+    pos: Vec3,
+    radius: f32,
+    vel: Vec3,
+    dt: f32,
+    prev: &[Contact],
+    out: &mut Vec<Contact>,
+) -> Vec3 {
     out.clear();
     let delta = vel * dt;
     let dist = delta.len();
@@ -172,7 +212,8 @@ pub fn move_sphere_bvh(
                 query_box = Aabb::new(p - pad_v, p + pad_v);
                 bvh.query_aabb(query_box, cand_buf);
             }
-            let Some((tri, c)) = deepest_contact_indexed(tris, cand_buf, p, radius) else {
+            let Some((tri, c)) = deepest_contact_indexed_extra(tris, cand_buf, extra_tris, p, radius)
+            else {
                 break;
             };
             p = p + c.normal * (c.depth + SKIN);

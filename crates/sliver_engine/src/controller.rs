@@ -3,7 +3,7 @@
 //! This is game-side policy built on the generic engine pieces (`collision.rs`, `motion.rs`).
 //! Nothing in those two files knows about players, floors, jumping or steps; it can move to the game repo.
 
-use crate::collision::{Contact, move_sphere, move_sphere_bvh};
+use crate::collision::{Contact, move_sphere, move_sphere_bvh_extra};
 use crate::motion::{ContactResponse, accelerate_toward, pre_move_friction_by, respond_by};
 use crate::scene::Tri;
 use sliver_math::{Bvh, Vec3};
@@ -110,6 +110,7 @@ fn horizontal_len(a: Vec3, b: Vec3) -> f32 {
 fn move_body(
     tris: &[Tri],
     bvh: Option<&Bvh>,
+    extra_tris: &[Tri],
     cand_buf: &mut Vec<u32>,
     pos: Vec3,
     radius: f32,
@@ -119,7 +120,18 @@ fn move_body(
     out: &mut Vec<Contact>,
 ) -> Vec3 {
     if let Some(bvh) = bvh {
-        move_sphere_bvh(tris, bvh, cand_buf, pos, radius, vel, dt, prev, out)
+        move_sphere_bvh_extra(
+            tris,
+            bvh,
+            extra_tris,
+            cand_buf,
+            pos,
+            radius,
+            vel,
+            dt,
+            prev,
+            out,
+        )
     } else {
         move_sphere(tris, pos, radius, vel, dt, prev, out)
     }
@@ -131,6 +143,7 @@ fn try_step_up(
     cfg: &WalkConfig,
     tris: &[Tri],
     bvh: Option<&Bvh>,
+    extra_tris: &[Tri],
     cand_buf: &mut Vec<u32>,
     scratch: &mut Vec<Contact>,
     start: Vec3,
@@ -148,6 +161,7 @@ fn try_step_up(
     let up = move_body(
         tris,
         bvh,
+        extra_tris,
         cand_buf,
         start,
         cfg.radius,
@@ -165,6 +179,7 @@ fn try_step_up(
     let fwd = move_body(
         tris,
         bvh,
+        extra_tris,
         cand_buf,
         up,
         cfg.radius,
@@ -183,6 +198,7 @@ fn try_step_up(
     let down = move_body(
         tris,
         bvh,
+        extra_tris,
         cand_buf,
         fwd,
         cfg.radius,
@@ -204,6 +220,7 @@ fn try_step_up(
     let fixed = move_body(
         tris,
         bvh,
+        extra_tris,
         cand_buf,
         cand,
         cfg.radius,
@@ -223,6 +240,7 @@ fn vertical_snap(
     cfg: &WalkConfig,
     tris: &[Tri],
     bvh: Option<&Bvh>,
+    extra_tris: &[Tri],
     cand_buf: &mut Vec<u32>,
     scratch: &mut Vec<Contact>,
     pos: Vec3,
@@ -230,6 +248,7 @@ fn vertical_snap(
     let p = move_body(
         tris,
         bvh,
+        extra_tris,
         cand_buf,
         pos,
         cfg.radius,
@@ -309,15 +328,36 @@ impl Walker {
     /// `wish` is the desired horizontal direction (length 0..=1, y ignored).
     /// `jump` must be true only on the tick where the jump is requested (press edge, not held).
     pub fn tick(&mut self, tris: &[Tri], dt: f32, wish: Vec3, jump: bool) {
-        self.tick_inner(tris, None, dt, wish, jump);
+        self.tick_inner(tris, None, &[], dt, wish, jump);
     }
 
     /// One fixed physics tick accelerated by a collision BVH (zero heap allocations).
     pub fn tick_bvh(&mut self, tris: &[Tri], bvh: &Bvh, dt: f32, wish: Vec3, jump: bool) {
-        self.tick_inner(tris, Some(bvh), dt, wish, jump);
+        self.tick_inner(tris, Some(bvh), &[], dt, wish, jump);
     }
 
-    fn tick_inner(&mut self, tris: &[Tri], bvh: Option<&Bvh>, dt: f32, wish: Vec3, jump: bool) {
+    /// One fixed physics tick against static BVH geometry plus solid dynamic entity triangles.
+    pub fn tick_bvh_with_extra(
+        &mut self,
+        tris: &[Tri],
+        bvh: &Bvh,
+        extra_tris: &[Tri],
+        dt: f32,
+        wish: Vec3,
+        jump: bool,
+    ) {
+        self.tick_inner(tris, Some(bvh), extra_tris, dt, wish, jump);
+    }
+
+    fn tick_inner(
+        &mut self,
+        tris: &[Tri],
+        bvh: Option<&Bvh>,
+        extra_tris: &[Tri],
+        dt: f32,
+        wish: Vec3,
+        jump: bool,
+    ) {
         let cfg = self.cfg;
         let step_wall = ContactResponse {
             restitution: 0.0,
@@ -406,6 +446,7 @@ impl Walker {
         let moved = move_body(
             tris,
             bvh,
+            extra_tris,
             &mut self.cand_tris,
             start,
             cfg.radius,
@@ -470,6 +511,7 @@ impl Walker {
                     &cfg,
                     tris,
                     bvh,
+                    extra_tris,
                     &mut self.cand_tris,
                     &mut self.scratch_contacts,
                     start,
@@ -537,6 +579,7 @@ impl Walker {
                 &cfg,
                 tris,
                 bvh,
+                extra_tris,
                 &mut self.cand_tris,
                 &mut self.scratch_contacts,
                 self.pos,

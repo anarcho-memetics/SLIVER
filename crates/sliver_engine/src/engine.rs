@@ -1,10 +1,11 @@
 use crate::controller::{WalkConfig, Walker};
+use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWorld, Transform};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
 use crate::raycast;
 use crate::scene::{
-    Texture, Tri, build_demo_room, build_playground, build_spinner, load_obj, tag_slivers,
+    Texture, Tri, build_demo_room, build_playground, load_obj, tag_slivers,
 };
 use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
@@ -148,6 +149,13 @@ pub struct Engine {
     world_bvh: Bvh,
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
+    pub entities: EntityWorld,
+    dynamic_tris: Vec<Tri>,
+    dynamic_spans: Vec<EntityDrawSpan>,
+    shadow_decals: Vec<ShadowDecal>,
+    solid_entity_tris: Vec<Tri>,
+    solid_entity_spans: Vec<(usize, usize, usize)>,
+    riding_entity: Option<usize>,
     lighting: Option<SceneLighting>,
     pvs: Option<PvsData>,
     pvs_enabled: bool,
@@ -171,6 +179,7 @@ pub struct Engine {
     in_playground: bool,
     slow_mo: bool,
     elapsed: f32,
+    sim_elapsed: f32,
     pending_sample: Option<PendingSample>,
 }
 
@@ -228,12 +237,22 @@ impl Engine {
             sky_tex_id: scene.sky_tex_id,
         };
 
+        let mut entities = EntityWorld::new();
+        populate_default_entities(&mut entities, scene.is_external_map, false);
+
         Self {
             collision_tris,
             collision_bvh,
             world_tris,
             world_bvh,
             world_textures: scene.textures,
+            entities,
+            dynamic_tris: Vec::with_capacity(256),
+            dynamic_spans: Vec::with_capacity(32),
+            shadow_decals: Vec::with_capacity(16),
+            solid_entity_tris: Vec::with_capacity(128),
+            solid_entity_spans: Vec::with_capacity(16),
+            riding_entity: None,
             lighting,
             pvs,
             pvs_enabled,
@@ -257,6 +276,7 @@ impl Engine {
             in_playground: false,
             slow_mo: false,
             elapsed: 0.0,
+            sim_elapsed: 0.0,
             pending_sample: None,
         }
     }
@@ -337,6 +357,9 @@ impl Engine {
         self.lighting = Some(lighting);
         self.pvs = None;
         self.pvs_enabled = false;
+        populate_default_entities(&mut self.entities, false, self.in_playground);
+        self.riding_entity = None;
+        self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
@@ -518,6 +541,11 @@ impl Engine {
         self.perf.hud_enabled
     }
 
+    /// Triggers the closest interactive `Door` entity within reach of the camera.
+    pub fn trigger_nearby_door(&mut self) -> bool {
+        self.entities.trigger_nearest_door(self.cam.pos, 3.2)
+    }
+
     /// Advances physics and renders one frame (mono or SBS) into `self.framebuffer()`.
     pub fn step(&mut self, raw_dt: f32, input: InputState) -> FrameReport {
         let frame_ms = raw_dt * 1000.0;
@@ -549,19 +577,52 @@ impl Engine {
 
         // 1) Fixed-timestep physics.
         let t_phys = Instant::now();
-        self.step_acc += if self.slow_mo { dt * 0.2 } else { dt };
+        let sim_dt = if self.slow_mo { dt * 0.2 } else { dt };
+        self.step_acc += sim_dt;
         while self.step_acc >= STEP {
             self.step_acc -= STEP;
             self.prev_body_pos = self.walker.pos;
             self.prev_bob = self.bob;
+            self.sim_elapsed += STEP;
 
-            self.walker.tick_bvh(
+            let ride_prev = self
+                .riding_entity
+                .and_then(|eid| self.entities.entities.get(eid))
+                .map(|e| e.transform.pos);
+            self.entities.update(STEP, self.sim_elapsed);
+            if let (Some(eid), Some(old_pos)) = (self.riding_entity, ride_prev)
+                && let Some(e) = self.entities.entities.get(eid)
+            {
+                let carry = e.transform.pos - old_pos;
+                self.walker.pos = self.walker.pos + carry;
+                self.prev_body_pos = self.prev_body_pos + carry;
+            }
+
+            self.entities.emit_solid_tris_near(
+                self.walker.pos,
+                self.walk_cfg.radius + 2.5,
+                &mut self.solid_entity_tris,
+                &mut self.solid_entity_spans,
+            );
+
+            self.walker.tick_bvh_with_extra(
                 &self.collision_tris,
                 &self.collision_bvh,
+                &self.solid_entity_tris,
                 STEP,
                 wish_dir,
                 self.jump_queued,
             );
+            self.riding_entity = self.walker.contacts.iter().find_map(|c| {
+                (c.normal.y > self.walk_cfg.walkable_normal_y && c.tri >= self.collision_tris.len())
+                    .then(|| c.tri - self.collision_tris.len())
+                    .and_then(|di| {
+                        self.solid_entity_spans
+                            .iter()
+                            .find(|&&(s, e, _)| di >= s && di < e)
+                            .map(|&(_, _, eid)| eid)
+                    })
+            });
             self.jump_queued = false;
 
             let speed = Vec3::new(self.walker.vel.x, 0.0, self.walker.vel.z).len();
@@ -602,31 +663,48 @@ impl Engine {
 
         // 1.5) Dynamic lighting pass (runs ONCE per frame before BandPool / SBS eyes).
         let t_light = Instant::now();
+        let (_, _, cam_fwd) = render_cam.basis();
         if self.cfg.vertex_lighting
             && let Some(l) = self.lighting.as_mut()
         {
-            let (_, _, cam_fwd) = render_cam.basis();
             l.update_frame(
                 &mut self.world_tris,
                 &self.world_bvh,
                 render_cam.pos,
                 cam_fwd,
             );
+            l.collect_entity_shadow_decals(
+                &self.entities,
+                &self.collision_tris,
+                &self.collision_bvh,
+                render_cam.pos,
+                &mut self.shadow_decals,
+            );
+        } else {
+            self.shadow_decals.clear();
+        }
+        self.entities.emit_visible_tris(
+            &render_cam,
+            self.fb.width,
+            self.fb.height,
+            &mut self.dynamic_tris,
+            &mut self.dynamic_spans,
+        );
+        if self.cfg.vertex_lighting
+            && let Some(l) = self.lighting.as_ref()
+        {
+            for span in &self.dynamic_spans {
+                l.shade_dynamic_tris(
+                    &mut self.dynamic_tris[span.start..span.end],
+                    span.center,
+                    render_cam.pos,
+                   cam_fwd,
+                );
+            }
         }
         let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
 
-        let mut spinner_buf;
-        let extra_tris: &[Tri] = if !self.is_external_map {
-            spinner_buf = build_spinner(self.elapsed * 1.1, Vec3::new(0.0, 2.5, -4.0));
-            if self.cfg.vertex_lighting
-                && let Some(l) = self.lighting.as_ref()
-            {
-                l.shade_dynamic_tris(&mut spinner_buf, Vec3::new(0.0, 2.5, -4.0));
-            }
-            &spinner_buf
-        } else {
-            &[]
-        };
+        let extra_tris: &[Tri] = &self.dynamic_tris;
 
         // 2) Clear + rasterize (mono or SBS).
         let lightmap = self.lighting.as_ref().and_then(|l| l.lightmap.as_ref());
@@ -687,10 +765,13 @@ impl Engine {
                 &render_cam,
                 &self.cfg,
             );
+            if !self.shadow_decals.is_empty() {
+                self.fb.draw_shadow_decals(&self.shadow_decals, &render_cam, &self.cfg);
+            }
             if !extra_tris.is_empty() {
                 drawn += self
                     .fb
-                    .draw_triangles(extra_tris, &[], &render_cam, &self.cfg);
+                    .draw_triangles(extra_tris, &self.world_textures, &render_cam, &self.cfg);
             }
             (clear_ms, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)
         };
@@ -714,6 +795,7 @@ impl Engine {
             render_ms: clear_ms + rast_ms,
         }
     }
+
 
     /// Completes the profiler record after the host presents the framebuffer.
     pub fn record_present_ms(&mut self, present_ms: f32) {
@@ -775,5 +857,64 @@ impl Engine {
                 view
             )
         }
+    }
+}
+
+fn populate_default_entities(
+    entities: &mut EntityWorld,
+    is_external_map: bool,
+    in_playground: bool,
+) {
+    entities.clear();
+    if is_external_map {
+        return;
+    }
+
+    let spinner_mesh = entities.add_mesh(DynamicMesh::octahedron(
+        0.65,
+        1.15,
+        [86, 172, 224],
+        [62, 134, 189],
+    ));
+    let crate_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(0.40, 0.40, 0.40),
+        [184, 170, 146],
+    ));
+
+    if !in_playground {
+        entities.spawn(Entity::new(
+            spinner_mesh,
+            Transform::from_pos(Vec3::new(0.0, 2.5, -4.0)),
+            EntityMotion::Spin {
+                yaw_speed: 1.1,
+                bob_amp: 0.08,
+                bob_freq: 2.0,
+                base_y: 2.5,
+            },
+            false,
+        ));
+        entities.spawn(Entity::new(
+            crate_mesh,
+            Transform::from_pos(Vec3::new(-3.8, 0.40, 0.5)),
+            EntityMotion::PingPong {
+                start: Vec3::new(-3.8, 0.40, 0.5),
+                end: Vec3::new(3.2, 0.40, 0.5),
+                speed: 0.75,
+                phase: 0.0,
+            },
+            true,
+        ));
+    } else {
+        entities.spawn(Entity::new(
+            spinner_mesh,
+            Transform::from_pos(Vec3::new(0.0, 2.5, 0.0)),
+            EntityMotion::Spin {
+                yaw_speed: 1.1,
+                bob_amp: 0.15,
+                bob_freq: 2.0,
+                base_y: 2.5,
+            },
+            false,
+        ));
     }
 }

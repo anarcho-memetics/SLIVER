@@ -13,3 +13,4 @@ pub mod slvg;
 pub mod stereo;
 pub mod view_bob;
 pub mod wad;
+pub mod entity;
