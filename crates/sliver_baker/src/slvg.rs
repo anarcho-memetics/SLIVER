@@ -3,6 +3,8 @@
 
 use crate::direct::BakedVertex;
 use crate::graph::LightGraph;
+use crate::lightmap::LightmapAtlas;
+use crate::pvs::PvsData;
 use crate::weights::{MAX_VERTEX_NODES, VertexBinding};
 use std::fmt;
 
@@ -20,6 +22,8 @@ pub const CHUNK_COLL: [u8; 4] = *b"COLL";
 pub const CHUNK_LGPH: [u8; 4] = *b"LGPH";
 pub const CHUNK_BAKE: [u8; 4] = *b"BAKE";
 pub const CHUNK_BVHS: [u8; 4] = *b"BVHS";
+pub const CHUNK_LMAP: [u8; 4] = *b"LMAP";
+pub const CHUNK_PVS: [u8; 4] = *b"PVS ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlvgError {
@@ -539,6 +543,139 @@ pub fn decode_baked_tris(
     Ok(out)
 }
 
+/// Encodes a `LightmapAtlas` into the `LMAP` chunk body (RGB24 luxels + per-tri UVs).
+pub fn encode_lightmap(atlas: &LightmapAtlas) -> Result<Vec<u8>, SlvgError> {
+    let expected_px = atlas
+        .width
+        .checked_mul(atlas.height)
+        .ok_or(SlvgError::InvalidData("lightmap dimensions overflow"))?;
+    if atlas.luxels.len() != expected_px {
+        return Err(SlvgError::InvalidData("lightmap luxel buffer length mismatch"));
+    }
+    let w_u32 = u32::try_from(atlas.width)
+        .map_err(|_| SlvgError::InvalidData("lightmap width exceeds u32::MAX"))?;
+    let h_u32 = u32::try_from(atlas.height)
+        .map_err(|_| SlvgError::InvalidData("lightmap height exceeds u32::MAX"))?;
+    let t_u32 = u32::try_from(atlas.tri_uvs.len())
+        .map_err(|_| SlvgError::InvalidData("too many lightmap triangles"))?;
+
+    let cap = 12 + expected_px * 3 + atlas.tri_uvs.len() * 24;
+    let mut w = SlvgWriter::with_capacity(cap);
+    w.write_u32(w_u32);
+    w.write_u32(h_u32);
+    w.write_u32(t_u32);
+    for &px in &atlas.luxels {
+        w.write_u8(((px >> 16) & 0xFF) as u8);
+        w.write_u8(((px >> 8) & 0xFF) as u8);
+        w.write_u8((px & 0xFF) as u8);
+    }
+    for uv3 in &atlas.tri_uvs {
+        for uv in uv3 {
+            w.write_f32(uv[0]);
+            w.write_f32(uv[1]);
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes and validates a `LightmapAtlas` from the `LMAP` chunk body.
+pub fn decode_lightmap(bytes: &[u8]) -> Result<LightmapAtlas, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let width = r.read_u32()? as usize;
+    let height = r.read_u32()? as usize;
+    let tri_count = r.read_u32()? as usize;
+    if width == 0 || height == 0 || !width.is_power_of_two() {
+        return Err(SlvgError::InvalidData("invalid lightmap atlas dimensions"));
+    }
+    let px_count = width.checked_mul(height).ok_or(SlvgError::UnexpectedEof)?;
+    let rgb_len = px_count.checked_mul(3).ok_or(SlvgError::UnexpectedEof)?;
+    let raw_rgb = r.read_exact(rgb_len)?;
+    let mut luxels = Vec::with_capacity(px_count);
+    for &rgb in raw_rgb.as_chunks::<3>().0 {
+        luxels.push((u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]));
+    }
+    let mut tri_uvs = Vec::with_capacity(tri_count);
+    for _ in 0..tri_count {
+        tri_uvs.push([
+            [r.read_f32()?, r.read_f32()?],
+            [r.read_f32()?, r.read_f32()?],
+            [r.read_f32()?, r.read_f32()?],
+        ]);
+    }
+    r.finish()?;
+    Ok(LightmapAtlas {
+        width,
+        height,
+        luxels,
+        tri_uvs,
+    })
+}
+
+/// Encodes a validated `PvsData` into the `PVS ` chunk body.
+pub fn encode_pvs(pvs: &PvsData) -> Result<Vec<u8>, SlvgError> {
+    pvs.validate().map_err(SlvgError::InvalidData)?;
+    let cap = 40 + pvs.cell_to_row.len() * 4 + pvs.bitsets.len() * 8;
+    let mut w = SlvgWriter::with_capacity(cap);
+    w.write_f32(pvs.origin[0]);
+    w.write_f32(pvs.origin[1]);
+    w.write_f32(pvs.origin[2]);
+    w.write_f32(pvs.cell_size_xz);
+    w.write_f32(pvs.cell_size_y);
+    w.write_u32(pvs.dims[0]);
+    w.write_u32(pvs.dims[1]);
+    w.write_u32(pvs.dims[2]);
+    w.write_u32(pvs.tri_count);
+    w.write_u32(pvs.active_cells);
+    w.write_u32_slice(&pvs.cell_to_row);
+    for &word in &pvs.bitsets {
+        w.write_u64(word);
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes and validates a `PvsData` from the `PVS ` chunk body.
+pub fn decode_pvs(bytes: &[u8]) -> Result<PvsData, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let origin = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+    let cell_size_xz = r.read_f32()?;
+    let cell_size_y = r.read_f32()?;
+    let dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+    let tri_count = r.read_u32()?;
+    let active_cells = r.read_u32()?;
+
+    let grid_len = (dims[0] as usize)
+        .checked_mul(dims[1] as usize)
+        .and_then(|v| v.checked_mul(dims[2] as usize))
+        .ok_or(SlvgError::InvalidData("PVS grid dimensions overflow"))?;
+    let row_words = (tri_count as usize).div_ceil(64);
+    let bit_words = (active_cells as usize)
+        .checked_mul(row_words)
+        .ok_or(SlvgError::InvalidData("PVS bitset size overflow"))?;
+
+    let cell_to_row = r.read_u32_vec(grid_len)?;
+    let bit_bytes = bit_words.checked_mul(8).ok_or(SlvgError::UnexpectedEof)?;
+    let raw_bits = r.read_exact(bit_bytes)?;
+    let mut bitsets = Vec::with_capacity(bit_words);
+    for &chunk in raw_bits.as_chunks::<8>().0 {
+        bitsets.push(u64::from_le_bytes(chunk));
+    }
+    r.finish()?;
+
+    let pvs = PvsData {
+        origin,
+        cell_size_xz,
+        cell_size_y,
+        dims,
+        tri_count,
+        row_words,
+        active_cells,
+        cell_to_row,
+        bitsets,
+    };
+    pvs.validate().map_err(SlvgError::InvalidData)?;
+    Ok(pvs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +754,23 @@ mod tests {
             decode_baked_tris(&bytes, 2),
             Err(SlvgError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn pvs_roundtrip_is_bit_exact() {
+        let pvs = PvsData {
+            origin: [-3.0, 0.0, -3.0],
+            cell_size_xz: 3.0,
+            cell_size_y: 3.0,
+            dims: [2, 1, 2],
+            tri_count: 70,
+            row_words: 2,
+            active_cells: 2,
+            cell_to_row: vec![0, crate::pvs::PVS_EMPTY_CELL, 1, crate::pvs::PVS_EMPTY_CELL],
+            bitsets: vec![0xDEAD_BEEF_CAFE_BABE, 0x3F, 0x0123_4567_89AB_CDEF, 0x15],
+        };
+        let encoded = encode_pvs(&pvs).unwrap();
+        let decoded = decode_pvs(&encoded).unwrap();
+        assert_eq!(decoded, pvs);
     }
 }

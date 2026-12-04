@@ -1,7 +1,7 @@
 use crate::controller::{WalkConfig, Walker};
-use crate::lighting::{SceneLighting, demo_room_lights, playground_lights};
+use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::raster::{Camera, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
 use crate::raycast;
 use crate::scene::{
     Texture, Tri, build_demo_room, build_playground, build_spinner, load_obj, tag_slivers,
@@ -10,6 +10,7 @@ use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
 use crate::wad;
+use sliver_baker::pvs::PvsData;
 use sliver_math::{Bvh, Vec3};
 use std::path::Path;
 use std::time::Instant;
@@ -148,6 +149,8 @@ pub struct Engine {
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
     lighting: Option<SceneLighting>,
+    pvs: Option<PvsData>,
+    pvs_enabled: bool,
     is_external_map: bool,
     thresh_idx: usize,
     sliver_count: usize,
@@ -190,6 +193,8 @@ impl Engine {
         let collision_tris = scene.collision_tris;
         let mut world_tris = scene.world_tris;
         let lighting = scene.lighting;
+        let pvs = scene.pvs;
+        let pvs_enabled = pvs.is_some();
 
         let thresh_idx = 2usize; // default threshold: 12 deg
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
@@ -214,6 +219,7 @@ impl Engine {
             debug_slivers: false,
             textures_enabled: true,
             vertex_lighting: lighting.is_some(),
+            specular_enabled: true,
             fog_enabled: true,
             fog_color: [16, 20, 26],
             fog_start: 4.5,
@@ -229,6 +235,8 @@ impl Engine {
             world_bvh,
             world_textures: scene.textures,
             lighting,
+            pvs,
+            pvs_enabled,
             is_external_map: scene.is_external_map,
             thresh_idx,
             sliver_count,
@@ -327,6 +335,8 @@ impl Engine {
         );
         self.world_tris = baked_tris;
         self.lighting = Some(lighting);
+        self.pvs = None;
+        self.pvs_enabled = false;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
@@ -348,12 +358,119 @@ impl Engine {
         self.cfg.vertex_lighting
     }
 
+    pub fn toggle_pvs(&mut self) -> bool {
+        if self.pvs.is_some() {
+            self.pvs_enabled = !self.pvs_enabled;
+        }
+        self.pvs_enabled
+    }
+
     pub fn toggle_flashlight(&mut self) -> bool {
         if let Some(l) = self.lighting.as_mut() {
             l.flashlight_on = !l.flashlight_on;
             return l.flashlight_on;
         }
         false
+    }
+
+    pub fn add_point_light(&mut self, light: DynamicPointLight) -> usize {
+        if let Some(l) = self.lighting.as_mut() {
+            l.point_lights.push(light);
+            return l.point_lights.len();
+        }
+        0
+    }
+
+    pub fn clear_point_lights(&mut self) {
+        if let Some(l) = self.lighting.as_mut() {
+            l.point_lights.clear();
+        }
+    }
+
+    pub fn point_lights_mut(&mut self) -> Option<&mut Vec<DynamicPointLight>> {
+        self.lighting.as_mut().map(|l| &mut l.point_lights)
+    }
+
+    /// Computes a collision-safe spawn point near the camera so dropped lights
+    /// never graze or clip through nearby walls, ceilings, or corners.
+    fn safe_light_pos(&self) -> Vec3 {
+        const MARGIN: f32 = 0.25;
+        const WALL_CLEARANCE: f32 = 0.35;
+        const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+        let body = self.walker.pos;
+        let mut pos = self.cam.pos;
+        let to_cam = pos - body;
+        let dist = to_cam.len();
+        if dist > 1e-4 {
+            let dir = to_cam * (1.0 / dist);
+            if let Some((_, hit)) = raycast::raycast_bvh(
+                &self.collision_bvh,
+                &self.collision_tris,
+                body,
+                dir,
+                dist,
+            ) {
+                pos = body + dir * (hit.t - MARGIN).max(0.0);
+            }
+        }
+
+        let probes = [
+            (Vec3::new(1.0, 0.0, 0.0), WALL_CLEARANCE),
+            (Vec3::new(-1.0, 0.0, 0.0), WALL_CLEARANCE),
+            (Vec3::new(0.0, 0.0, 1.0), WALL_CLEARANCE),
+            (Vec3::new(0.0, 0.0, -1.0), WALL_CLEARANCE),
+            (Vec3::new(DIAG, 0.0, DIAG), WALL_CLEARANCE),
+            (Vec3::new(-DIAG, 0.0, DIAG), WALL_CLEARANCE),
+            (Vec3::new(DIAG, 0.0, -DIAG), WALL_CLEARANCE),
+            (Vec3::new(-DIAG, 0.0, -DIAG), WALL_CLEARANCE),
+            (Vec3::new(0.0, 1.0, 0.0), MARGIN),
+            (Vec3::new(0.0, -1.0, 0.0), MARGIN),
+        ];
+        for (dir, clearance) in probes {
+            if let Some((_, hit)) = raycast::raycast_bvh(
+                &self.collision_bvh,
+                &self.collision_tris,
+                pos,
+                dir,
+                clearance,
+            ) {
+                let want = clearance - hit.t;
+                let push_dir = Vec3::new(-dir.x, -dir.y, -dir.z);
+                let max_push = match raycast::raycast_bvh(
+                    &self.collision_bvh,
+                    &self.collision_tris,
+                    pos,
+                    push_dir,
+                    want + 0.05,
+                ) {
+                    Some((_, opp)) => ((opp.t - hit.t) * 0.5).max(0.0),
+                    None => want,
+                };
+                pos = pos + push_dir * want.min(max_push);
+            }
+        }
+        pos
+    }
+
+    /// Drops a colored test point light at the current camera position (up to 16 active).
+    pub fn drop_test_light(&mut self) -> Option<(usize, &'static str)> {
+        const PALETTE: [([f32; 3], &str); 4] = [
+            ([1.0, 0.55, 0.15], "AMBER"),
+            ([0.15, 0.75, 1.0], "CYAN"),
+            ([0.25, 1.0, 0.35], "TOXIC"),
+            ([1.0, 0.22, 0.25], "CRIMSON"),
+        ];
+        self.lighting.as_ref()?;
+        let pos = self.safe_light_pos();
+        let l = self.lighting.as_mut()?;
+        if l.point_lights.len() >= 16 {
+            return Some((l.point_lights.len(), "MAX"));
+        }
+        let (color, name) = PALETTE[l.point_lights.len() % PALETTE.len()];
+        l.point_lights
+            .push(DynamicPointLight::new(pos, color, 9.0, 1.15));
+        Some((l.point_lights.len(), name))
     }
 
     pub fn toggle_slow_mo(&mut self) -> bool {
@@ -363,6 +480,11 @@ impl Engine {
 
     pub fn toggle_textures(&mut self) {
         self.cfg.textures_enabled = !self.cfg.textures_enabled;
+    }
+
+    pub fn toggle_specular(&mut self) -> bool {
+        self.cfg.specular_enabled = !self.cfg.specular_enabled;
+        self.cfg.specular_enabled
     }
 
     pub fn toggle_sbs(&mut self) -> bool {
@@ -507,6 +629,26 @@ impl Engine {
         };
 
         // 2) Clear + rasterize (mono or SBS).
+        let lightmap = self.lighting.as_ref().and_then(|l| l.lightmap.as_ref());
+        let active_pvs = self.pvs.as_ref().filter(|_| self.pvs_enabled);
+        let flashlight = self
+            .cfg
+            .vertex_lighting
+            .then_some(self.lighting.as_ref())
+            .flatten()
+            .filter(|l| l.lightmap.is_some() && l.flashlight_on)
+            .map(|l| {
+               let p = &l.flashlight_profile;
+                FlashlightSpec {
+                    range: p.range,
+                    falloff_k: p.falloff_k,
+                    f_range: p.f_range,
+                    cos_outer: p.cos_outer,
+                    cos_inner: p.cos_inner,
+                    color: p.color,
+                    intensity: p.intensity,
+                }
+            });
         let (clear_ms, rast_ms, drawn) = if self.stereo.enabled {
             let t_rast = Instant::now();
             let w = self.fb.width;
@@ -520,6 +662,9 @@ impl Engine {
                     world_bvh: Some(&self.world_bvh),
                     extra_tris,
                     textures: &self.world_textures,
+                    lightmap,
+                    pvs: active_pvs,
+                    flashlight,
                     cam: &render_cam,
                     cfg: &self.cfg,
                 },
@@ -528,14 +673,17 @@ impl Engine {
             (0.0, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)
         } else {
             let t_clear = Instant::now();
-            self.fb.clear(self.cfg.fog_color);
+            self.fb.clear_deferred(self.cfg.fog_color);
             let clear_ms = t_clear.elapsed().as_secs_f32() * 1000.0;
 
             let t_rast = Instant::now();
-            let mut drawn = self.fb.draw_triangles_bvh(
+            self.fb.set_flashlight(flashlight);
+            let mut drawn = self.fb.draw_triangles_bvh_lightmapped_pvs(
                 &self.world_tris,
-                &self.world_bvh,
+                Some(&self.world_bvh),
                 &self.world_textures,
+                lightmap,
+                active_pvs,
                 &render_cam,
                 &self.cfg,
             );

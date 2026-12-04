@@ -117,6 +117,8 @@ pub struct Tri {
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
     pub uv2: [f32; 2],
+    /// Static lightmap atlas coordinates in luxel space (`[-1.0, -1.0]` when unmapped).
+    pub lm_uv: [[f32; 2]; 3],
     pub color: [u8; 3],
     /// Per-vertex RGB light (`0..=255`) for Variant 7A Gouraud shading (`[p0, p1, p2]`).
     pub vlight: [[u8; 3]; 3],
@@ -136,6 +138,7 @@ impl Tri {
             uv0: [0.0, 0.0],
             uv1: [0.0, 0.0],
             uv2: [0.0, 0.0],
+            lm_uv: [[-1.0, -1.0]; 3],
             color,
             vlight: [[255, 255, 255]; 3],
             light: 255,
@@ -163,6 +166,7 @@ impl Tri {
             uv0,
             uv1,
             uv2,
+            lm_uv: [[-1.0, -1.0]; 3],
             color,
             vlight: [[light, light, light]; 3],
             light,

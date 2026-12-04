@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:minifb"]
+desktop = ["dep:winit", "dep:softbuffer"]
 
 [[bin]]
 name = "sliver_engine"
@@ -19,4 +19,5 @@ path = "src/bin/sliver_bake.rs"
 [dependencies]
 sliver_math = { path = "../sliver_math" }
 sliver_baker = { path = "../sliver_baker" }
-minifb = { version = "0.27", optional = true }
+winit = { version = "0.30", optional = true }
+softbuffer = { version = "0.4", optional = true }

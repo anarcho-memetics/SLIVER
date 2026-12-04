@@ -1,0 +1,544 @@
+//! Offline static lightmap atlas baker (100% safe Rust, parallel via `std::thread::scope`).
+
+use crate::direct::{
+    BakeConfig, StaticLight, eval_point_static_rgb, prepare_lights, quantize_light_u8,
+    soft_compress_rgb,
+};
+use crate::graph::LightGraph;
+use crate::raycast::{Bvh, dot3, sub3};
+
+/// Sentinel UV coordinate marking triangles without a lightmap chart (e.g. sky or degenerate).
+pub const UNMAPPED_LM_UV: [[f32; 2]; 3] = [[-1.0, -1.0]; 3];
+
+/// Input triangle geometry for offline lightmap baking.
+#[derive(Debug, Clone, Copy)]
+pub struct LightmapTriInput {
+    pub p: [[f32; 3]; 3],
+    pub normal: [f32; 3],
+    /// Per-triangle additive ambient floor (e.g. base ambient + WAD sector light).
+    pub ambient_floor: f32,
+    /// When true, skips atlas allocation and writes `UNMAPPED_LM_UV`.
+    pub skip: bool,
+}
+
+/// Parameters controlling lightmap luxel density and atlas layout.
+#[derive(Debug, Clone, Copy)]
+pub struct LightmapConfig {
+    /// World meters per luxel (smaller = sharper shadows, larger atlas).
+    pub luxel_size: f32,
+    /// Maximum interior luxels per triangle axis (excludes 1-luxel gutter per side).
+    pub max_chart_dim: usize,
+    /// Power-of-two atlas width in luxels (allows bit-shift row addressing in the rasterizer).
+    pub atlas_width: usize,
+    /// Rule 3A soft compression threshold (matches runtime `SOFT_THRESHOLD`).
+    pub soft_threshold: f32,
+}
+
+impl Default for LightmapConfig {
+    fn default() -> Self {
+        Self {
+            luxel_size: 0.25,
+            max_chart_dim: 64,
+            atlas_width: 1024,
+            soft_threshold: 0.85,
+        }
+    }
+}
+
+/// Baked static lightmap atlas ready for `.slvg` persistence and software rasterization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightmapAtlas {
+    pub width: usize,
+    pub height: usize,
+    /// Packed `0x00RRGGBB` pre-compressed luxels (`width * height`).
+    pub luxels: Vec<u32>,
+    /// Per-triangle lightmap UVs in luxel coordinates (`UNMAPPED_LM_UV` if unmapped).
+    pub tri_uvs: Vec<[[f32; 2]; 3]>,
+}
+
+struct ChartPlan {
+    tri_idx: usize,
+    chart_w: usize,
+    chart_h: usize,
+    ox: usize,
+    oy: usize,
+    u_origin: f32,
+    v_origin: f32,
+    step_u: f32,
+    step_v: f32,
+    t_axis: [f32; 3],
+    b_axis: [f32; 3],
+    tri_uv2d: [[f32; 2]; 3],
+}
+
+/// Packs and bakes a static lightmap atlas in parallel across CPU cores.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_lightmap_atlas(
+    tris: &[LightmapTriInput],
+    graph: &LightGraph,
+    indirect_nodes: &[[f32; 3]],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[StaticLight],
+    bake_cfg: BakeConfig,
+    lm_cfg: LightmapConfig,
+) -> LightmapAtlas {
+    let atlas_w = lm_cfg.atlas_width.max(64).next_power_of_two();
+    let max_in = lm_cfg.max_chart_dim.clamp(2, atlas_w - 2);
+    let luxel_size = lm_cfg.luxel_size.max(0.05);
+
+    let mut plans = Vec::with_capacity(tris.len());
+    for (tri_idx, t) in tris.iter().enumerate() {
+        if t.skip {
+            continue;
+        }
+        let e01 = sub3(t.p[1], t.p[0]);
+        let e02 = sub3(t.p[2], t.p[0]);
+        let area2 = dot3(cross3(e01, e02), cross3(e01, e02));
+        if area2 <= 1e-10 {
+            continue;
+        }
+
+        let (t_axis, b_axis) = surface_basis(t.normal);
+        let uv2d = [
+            [dot3(t.p[0], t_axis), dot3(t.p[0], b_axis)],
+            [dot3(t.p[1], t_axis), dot3(t.p[1], b_axis)],
+            [dot3(t.p[2], t_axis), dot3(t.p[2], b_axis)],
+        ];
+        let u_min = uv2d[0][0].min(uv2d[1][0]).min(uv2d[2][0]);
+        let u_max = uv2d[0][0].max(uv2d[1][0]).max(uv2d[2][0]);
+        let v_min = uv2d[0][1].min(uv2d[1][1]).min(uv2d[2][1]);
+        let v_max = uv2d[0][1].max(uv2d[1][1]).max(uv2d[2][1]);
+
+        // Snap chart bounds to a shared world-space luxel grid so coplanar triangles align seamlessly.
+        let u_origin = (u_min / luxel_size).floor() * luxel_size;
+        let u_end = ((u_max / luxel_size).ceil() * luxel_size).max(u_origin + luxel_size);
+        let v_origin = (v_min / luxel_size).floor() * luxel_size;
+        let v_end = ((v_max / luxel_size).ceil() * luxel_size).max(v_origin + luxel_size);
+        let cells_u = (((u_end - u_origin) / luxel_size).round() as usize).max(1);
+        let cells_v = (((v_end - v_origin) / luxel_size).round() as usize).max(1);
+        let w_in = (cells_u + 1).min(max_in);
+        let h_in = (cells_v + 1).min(max_in);
+        let step_u = ((u_end - u_origin) / (w_in - 1) as f32).max(1e-5);
+        let step_v = ((v_end - v_origin) / (h_in - 1) as f32).max(1e-5);
+
+        plans.push(ChartPlan {
+            tri_idx,
+            chart_w: w_in + 2,
+            chart_h: h_in + 2,
+            ox: 0,
+            oy: 0,
+            u_origin,
+            v_origin,
+            step_u,
+            step_v,
+            t_axis,
+            b_axis,
+            tri_uv2d: uv2d,
+        });
+    }
+
+    if plans.is_empty() {
+        return LightmapAtlas {
+            width: atlas_w,
+            height: 1,
+            luxels: vec![0; atlas_w],
+            tri_uvs: vec![UNMAPPED_LM_UV; tris.len()],
+        };
+    }
+
+    // Shelf-pack sorted by chart height descending for tight atlas utilization.
+    plans.sort_unstable_by(|a, b| {
+        b.chart_h
+            .cmp(&a.chart_h)
+            .then_with(|| b.chart_w.cmp(&a.chart_w))
+            .then_with(|| a.tri_idx.cmp(&b.tri_idx))
+    });
+
+    let mut cur_x = 0usize;
+    let mut cur_y = 0usize;
+    let mut shelf_h = 0usize;
+    for plan in &mut plans {
+        if cur_x + plan.chart_w > atlas_w {
+            cur_y += shelf_h;
+            cur_x = 0;
+            shelf_h = 0;
+        }
+        plan.ox = cur_x;
+        plan.oy = cur_y;
+        cur_x += plan.chart_w;
+        shelf_h = shelf_h.max(plan.chart_h);
+    }
+    let atlas_h = (cur_y + shelf_h).max(1);
+
+    let mut tri_uvs = vec![UNMAPPED_LM_UV; tris.len()];
+    for plan in &plans {
+        let mut uvs = [[0.0f32; 2]; 3];
+        for (k, p2) in plan.tri_uv2d.iter().enumerate() {
+            let lu = plan.ox as f32 + 1.5 + (p2[0] - plan.u_origin) / plan.step_u;
+            let lv = plan.oy as f32 + 1.5 + (p2[1] - plan.v_origin) / plan.step_v;
+            uvs[k] = [lu, lv];
+        }
+        tri_uvs[plan.tri_idx] = uvs;
+    }
+
+    let n = graph.num_nodes();
+    assert_eq!(
+        indirect_nodes.len(),
+        n,
+        "indirect_nodes.len() must match num_nodes"
+    );
+    let mut ind_r = Vec::with_capacity(n);
+    let mut ind_g = Vec::with_capacity(n);
+    let mut ind_b = Vec::with_capacity(n);
+    for c in indirect_nodes {
+        ind_r.push(c[0]);
+        ind_g.push(c[1]);
+        ind_b.push(c[2]);
+    }
+    let ind = [ind_r.as_slice(), ind_g.as_slice(), ind_b.as_slice()];
+    let prepared = prepare_lights(lights, bvh);
+    let prepared_ref = prepared.as_slice();
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(plans.len().max(1));
+
+    let mut chart_pixels: Vec<Vec<u32>> = vec![Vec::new(); plans.len()];
+    let chunk_size = plans.len().div_ceil(threads);
+
+    std::thread::scope(|s| {
+        for (plan_chunk, out_chunk) in plans
+            .chunks(chunk_size)
+            .zip(chart_pixels.chunks_mut(chunk_size))
+        {
+            s.spawn(move || {
+                for (plan, dst) in plan_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *dst = bake_single_chart(
+                        plan,
+                        &tris[plan.tri_idx],
+                        graph,
+                        ind,
+                        bvh,
+                        sky_bvh,
+                        prepared_ref,
+                        bake_cfg,
+                        lm_cfg.soft_threshold,
+                    );
+                }
+            });
+        }
+    });
+
+    let mut luxels = vec![0u32; atlas_w * atlas_h];
+    for (plan, pixels) in plans.iter().zip(&chart_pixels) {
+        for ly in 0..plan.chart_h {
+            let src_off = ly * plan.chart_w;
+            let dst_off = (plan.oy + ly) * atlas_w + plan.ox;
+            luxels[dst_off..dst_off + plan.chart_w]
+                .copy_from_slice(&pixels[src_off..src_off + plan.chart_w]);
+        }
+    }
+
+    LightmapAtlas {
+        width: atlas_w,
+        height: atlas_h,
+        luxels,
+        tri_uvs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_single_chart(
+    plan: &ChartPlan,
+    tri: &LightmapTriInput,
+    graph: &LightGraph,
+    indirect_rgb: [&[f32]; 3],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[crate::direct::PreparedLight<'_>],
+    bake_cfg: BakeConfig,
+    soft_threshold: f32,
+) -> Vec<u32> {
+    let mut out = vec![0u32; plan.chart_w * plan.chart_h];
+    let centroid = [
+        (tri.p[0][0] + tri.p[1][0] + tri.p[2][0]) * (1.0 / 3.0),
+        (tri.p[0][1] + tri.p[1][1] + tri.p[2][1]) * (1.0 / 3.0),
+        (tri.p[0][2] + tri.p[1][2] + tri.p[2][2]) * (1.0 / 3.0),
+    ];
+
+    let plane_d = dot3(tri.p[0], tri.normal);
+    let max_extrap = plan.step_u.max(plan.step_v) * 1.5;
+
+    for ly in 0..plan.chart_h {
+        let v = plan.v_origin + (ly as f32 - 1.0) * plan.step_v;
+        let row_off = ly * plan.chart_w;
+        for lx in 0..plan.chart_w {
+            let u = plan.u_origin + (lx as f32 - 1.0) * plan.step_u;
+            let sample_p = resolve_chart_sample_pos(
+                tri.p,
+                tri.normal,
+                plan.t_axis,
+                plan.b_axis,
+                plan.tri_uv2d,
+                centroid,
+                plane_d,
+                u,
+                v,
+                max_extrap,
+                bvh,
+            );
+
+            let mut rgb = eval_point_static_rgb(
+                graph,
+                indirect_rgb,
+                bvh,
+                sky_bvh,
+                lights,
+                sample_p,
+                tri.normal,
+                bake_cfg,
+            );
+            rgb[0] += tri.ambient_floor;
+            rgb[1] += tri.ambient_floor;
+            rgb[2] += tri.ambient_floor;
+
+            let comp = soft_compress_rgb(rgb, soft_threshold);
+            let r = u32::from(quantize_light_u8(comp[0]));
+            let g = u32::from(quantize_light_u8(comp[1]));
+            let b = u32::from(quantize_light_u8(comp[2]));
+            out[row_off + lx] = (r << 16) | (g << 8) | b;
+        }
+    }
+    out
+}
+
+/// Resolves the 3D world-space sample point for a chart luxel at `(u, v)`.
+/// Uses the exact coplanar position when within `max_extrap` of the triangle and unobstructed
+/// (with a 2.5 cm overshoot check so luxels flush against walls or stair risers fall back cleanly
+/// inside the triangle instead of self-shadowing or leaking across corners).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_chart_sample_pos(
+    tri_p: [[f32; 3]; 3],
+    normal: [f32; 3],
+    t_axis: [f32; 3],
+    b_axis: [f32; 3],
+    tri_uv2d: [[f32; 2]; 3],
+    centroid: [f32; 3],
+    plane_d: f32,
+    u: f32,
+    v: f32,
+    max_extrap: f32,
+    bvh: &Bvh,
+) -> [f32; 3] {
+    let planar_p = [
+        t_axis[0] * u + b_axis[0] * v + normal[0] * plane_d,
+        t_axis[1] * u + b_axis[1] * v + normal[1] * plane_d,
+        t_axis[2] * u + b_axis[2] * v + normal[2] * plane_d,
+    ];
+    let (w0, w1, w2) = clamped_barycentric_2d([u, v], tri_uv2d[0], tri_uv2d[1], tri_uv2d[2]);
+    let clamped_p = [
+        tri_p[0][0] * w0 + tri_p[1][0] * w1 + tri_p[2][0] * w2,
+        tri_p[0][1] * w0 + tri_p[1][1] * w1 + tri_p[2][1] * w2,
+        tri_p[0][2] * w0 + tri_p[1][2] * w1 + tri_p[2][2] * w2,
+    ];
+    let inward_p = inset_toward(clamped_p, centroid, 0.035);
+
+    let d = sub3(planar_p, clamped_p);
+    if dot3(d, d) <= max_extrap * max_extrap {
+        let lift = 0.025f32;
+        let lifted_in = [
+            inward_p[0] + normal[0] * lift,
+            inward_p[1] + normal[1] * lift,
+            inward_p[2] + normal[2] * lift,
+        ];
+        let lifted_pl = [
+            planar_p[0] + normal[0] * lift,
+            planar_p[1] + normal[1] * lift,
+            planar_p[2] + normal[2] * lift,
+        ];
+        let seg = sub3(lifted_pl, lifted_in);
+        let seg_len2 = dot3(seg, seg);
+        if seg_len2 <= 1e-8 {
+            return planar_p;
+        }
+        let seg_len = seg_len2.sqrt();
+        let inv = 1.0 / seg_len;
+        let dir = [seg[0] * inv, seg[1] * inv, seg[2] * inv];
+        if !bvh.any_hit(lifted_in, dir, 1e-4, seg_len + 0.025) {
+            return planar_p;
+        }
+    }
+    inward_p
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt().max(1e-6);
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// World-aligned orthonormal tangent frame `(T, B)` for a surface normal `n`.
+pub fn surface_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ref_axis = if n[1].abs() > 0.7 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let t = normalize3(cross3(ref_axis, n));
+    let b = normalize3(cross3(n, t));
+    (t, b)
+}
+
+#[inline]
+pub fn inset_toward(p: [f32; 3], centroid: [f32; 3], max_shift: f32) -> [f32; 3] {
+    let d = sub3(centroid, p);
+    let dist = dot3(d, d).sqrt();
+    if dist <= 1e-5 {
+        return p;
+    }
+    let shift = max_shift.min(dist * 0.25);
+    let s = shift / dist;
+    [p[0] + d[0] * s, p[1] + d[1] * s, p[2] + d[2] * s]
+}
+
+/// Returns barycentric weights `(w0, w1, w2)` of `p` clamped to triangle `(a, b, c)` in 2D.
+fn clamped_barycentric_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> (f32, f32, f32) {
+    let v0 = [b[0] - a[0], b[1] - a[1]];
+    let v1 = [c[0] - a[0], c[1] - a[1]];
+    let v2 = [p[0] - a[0], p[1] - a[1]];
+    let denom = v0[0] * v1[1] - v1[0] * v0[1];
+    if denom.abs() > 1e-10 {
+        let inv = 1.0 / denom;
+        let w1 = (v2[0] * v1[1] - v1[0] * v2[1]) * inv;
+        let w2 = (v0[0] * v2[1] - v2[0] * v0[1]) * inv;
+        let w0 = 1.0 - w1 - w2;
+        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+            return (w0, w1, w2);
+        }
+    }
+
+    // Outside triangle: pick the closest point across the 3 edges.
+    let edges = [
+        (a, b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (b, c, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        (c, a, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut best_d2 = f32::INFINITY;
+    let mut best_w = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    for (p0, p1, w_start, w_end) in edges {
+        let ex = p1[0] - p0[0];
+        let ey = p1[1] - p0[1];
+        let len2 = ex * ex + ey * ey;
+        let t = if len2 > 1e-10 {
+            (((p[0] - p0[0]) * ex + (p[1] - p0[1]) * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = p0[0] + ex * t;
+        let qy = p0[1] + ey * t;
+        let d2 = (p[0] - qx) * (p[0] - qx) + (p[1] - qy) * (p[1] - qy);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            let inv_t = 1.0 - t;
+            best_w = (
+                w_start[0] * inv_t + w_end[0] * t,
+                w_start[1] * inv_t + w_end[1] * t,
+                w_start[2] * inv_t + w_end[2] * t,
+            );
+        }
+    }
+    best_w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct::bake_graph_static;
+    use crate::graph::GraphBuilder;
+    use crate::ini::LightProfile;
+    use crate::raycast::Triangle;
+
+    #[test]
+    fn lightmap_atlas_captures_shadow_inside_single_large_triangle() {
+        // Large 8x8 m floor quad (only 2 triangles) with a wall casting a shadow across the middle.
+        let floor = [
+            LightmapTriInput {
+                p: [[-4.0, 0.0, -4.0], [-4.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
+                normal: [0.0, 1.0, 0.0],
+                ambient_floor: 0.02,
+                skip: false,
+            },
+            LightmapTriInput {
+                p: [[-4.0, 0.0, -4.0], [4.0, 0.0, 4.0], [4.0, 0.0, -4.0]],
+                normal: [0.0, 1.0, 0.0],
+                ambient_floor: 0.02,
+                skip: false,
+            },
+        ];
+        let blocker = vec![
+            Triangle::new([0.0, 0.0, -4.0], [0.0, 3.0, -4.0], [0.0, 3.0, 4.0]),
+            Triangle::new([0.0, 0.0, -4.0], [0.0, 3.0, 4.0], [0.0, 0.0, 4.0]),
+        ];
+        let bvh = Bvh::build(blocker);
+
+        let mut gb = GraphBuilder::new();
+        gb.add_node([-2.0, 1.5, 0.0]);
+        let mut graph = gb.build();
+
+        let lamp = StaticLight {
+            pos: [-2.0, 2.5, 0.0],
+            dir: [0.0, -1.0, 0.0],
+            profile: LightProfile {
+                range: 12.0,
+                falloff_k: 0.15,
+                f_range: 1.0 / (1.0 + 0.15 * 144.0),
+                cos_outer: -1.0,
+                cos_inner: -1.0,
+                cos_search: -1.0,
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+            },
+        };
+        let cfg = BakeConfig::default();
+        let indirect = bake_graph_static(&mut graph, &bvh, std::slice::from_ref(&lamp), &[[0.8; 3]], cfg);
+
+        let atlas = bake_lightmap_atlas(
+            &floor,
+            &graph,
+            &indirect,
+            &bvh,
+            None,
+            &[lamp],
+            cfg,
+            LightmapConfig::default(),
+        );
+
+        assert_eq!(atlas.tri_uvs.len(), 2);
+        assert_eq!(atlas.luxels.len(), atlas.width * atlas.height);
+        // Interior point directly under the lamp (-2,0,0) vs shadowed corner (4,0,4).
+        let sample = |uv: [f32; 2]| -> u32 {
+            let x = (uv[0].floor() as usize).min(atlas.width - 1);
+            let y = (uv[1].floor() as usize).min(atlas.height - 1);
+            atlas.luxels[y * atlas.width + x] & 0xFF
+        };
+        let uv = atlas.tri_uvs[0];
+        let uv_under_lamp = [
+            uv[0][0] * 0.5 + uv[1][0] * 0.25 + uv[2][0] * 0.25,
+            uv[0][1] * 0.5 + uv[1][1] * 0.25 + uv[2][1] * 0.25,
+        ];
+        let lit = sample(uv_under_lamp);
+       let shd = sample(uv[2]);
+        assert!(lit > shd + 80, "expected lit ({lit}) >> shadowed ({shd})");
+    }
+}
