@@ -212,7 +212,8 @@ pub fn move_sphere_bvh_extra(
                 query_box = Aabb::new(p - pad_v, p + pad_v);
                 bvh.query_aabb(query_box, cand_buf);
             }
-            let Some((tri, c)) = deepest_contact_indexed_extra(tris, cand_buf, extra_tris, p, radius)
+            let Some((tri, c)) =
+                deepest_contact_indexed_extra(tris, cand_buf, extra_tris, p, radius)
             else {
                 break;
             };

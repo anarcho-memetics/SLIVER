@@ -4,9 +4,7 @@ use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playgr
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
 use crate::raycast;
-use crate::scene::{
-    Texture, Tri, build_demo_room, build_playground, load_obj, tag_slivers,
-};
+use crate::scene::{Texture, Tri, build_demo_room, build_playground, load_obj, tag_slivers};
 use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
@@ -34,6 +32,7 @@ pub struct World {
     pub walk_cfg: WalkConfig,
     pub light_hints: Vec<wad::WadLightHint>,
     pub light_seeds: Vec<Vec3>,
+    pub doors: Vec<wad::WadDoor>,
 }
 
 impl World {
@@ -45,6 +44,7 @@ impl World {
             textures: Vec::new(),
             light_hints: Vec::new(),
             light_seeds: Vec::new(),
+            doors: Vec::new(),
             sky_tex_id: None,
             is_external_map: false,
             body_start: Vec3::new(0.0, walk_cfg.radius, 4.2),
@@ -85,6 +85,7 @@ impl World {
             walk_cfg,
             light_hints: map.lights,
             light_seeds: map.seed_points,
+            doors: map.doors,
         }
     }
 
@@ -100,6 +101,7 @@ impl World {
             textures: Vec::new(),
             light_hints: Vec::new(),
             light_seeds: Vec::new(),
+            doors: Vec::new(),
             sky_tex_id: None,
             is_external_map: true,
             body_start: Vec3::new(0.0, 1.5, 8.0),
@@ -238,7 +240,11 @@ impl Engine {
         };
 
         let mut entities = EntityWorld::new();
-        populate_default_entities(&mut entities, scene.is_external_map, false);
+        if !scene.doors.is_empty() {
+            populate_wad_doors(&mut entities, &scene.doors);
+        } else {
+            populate_default_entities(&mut entities, scene.is_external_map, false);
+        }
 
         Self {
             collision_tris,
@@ -427,13 +433,9 @@ impl Engine {
         let dist = to_cam.len();
         if dist > 1e-4 {
             let dir = to_cam * (1.0 / dist);
-            if let Some((_, hit)) = raycast::raycast_bvh(
-                &self.collision_bvh,
-                &self.collision_tris,
-                body,
-                dir,
-                dist,
-            ) {
+            if let Some((_, hit)) =
+                raycast::raycast_bvh(&self.collision_bvh, &self.collision_tris, body, dir, dist)
+            {
                 pos = body + dir * (hit.t - MARGIN).max(0.0);
             }
         }
@@ -543,7 +545,7 @@ impl Engine {
 
     /// Triggers the closest interactive `Door` entity within reach of the camera.
     pub fn trigger_nearby_door(&mut self) -> bool {
-        self.entities.trigger_nearest_door(self.cam.pos, 3.2)
+        self.entities.trigger_nearest_door(self.cam.pos, 4.0)
     }
 
     /// Advances physics and renders one frame (mono or SBS) into `self.framebuffer()`.
@@ -589,6 +591,46 @@ impl Engine {
                 .riding_entity
                 .and_then(|eid| self.entities.entities.get(eid))
                 .map(|e| e.transform.pos);
+
+            // Reopen any closing door if the player is standing inside its doorway footprint.
+            let pad = self.walk_cfg.radius + 0.12;
+            for e in &mut self.entities.entities {
+                if let EntityMotion::Door {
+                    closed_pos,
+                    open_pos,
+                    open_t,
+                    target_open,
+                    open_hold,
+                    ..
+                } = &mut e.motion
+                    && !*target_open
+                    && *open_t > 0.02
+                    && let Some(mesh) = self.entities.meshes.get(e.mesh_id)
+                {
+                    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for t in &mesh.tris {
+                        for p in [t.p0, t.p1, t.p2] {
+                            min_x = min_x.min(p.x);
+                            max_x = max_x.max(p.x);
+                            min_z = min_z.min(p.z);
+                            max_z = max_z.max(p.z);
+                        }
+                    }
+                    let lx = self.walker.pos.x - closed_pos.x;
+                    let lz = self.walker.pos.z - closed_pos.z;
+                    let in_xz = lx >= min_x - pad
+                        && lx <= max_x + pad
+                        && lz >= min_z - pad
+                        && lz <= max_z + pad;
+                    let in_y = self.walker.pos.y < open_pos.y + self.walk_cfg.radius;
+                    if in_xz && in_y {
+                        *target_open = true;
+                        *open_hold = 0.0;
+                    }
+                }
+            }
+
             self.entities.update(STEP, self.sim_elapsed);
             if let (Some(eid), Some(old_pos)) = (self.riding_entity, ride_prev)
                 && let Some(e) = self.entities.entities.get(eid)
@@ -691,14 +733,14 @@ impl Engine {
             &mut self.dynamic_spans,
         );
         if self.cfg.vertex_lighting
-            && let Some(l) = self.lighting.as_ref()
+            && let Some(l) = self.lighting.as_mut()
         {
             for span in &self.dynamic_spans {
                 l.shade_dynamic_tris(
                     &mut self.dynamic_tris[span.start..span.end],
                     span.center,
                     render_cam.pos,
-                   cam_fwd,
+                    cam_fwd,
                 );
             }
         }
@@ -716,7 +758,7 @@ impl Engine {
             .flatten()
             .filter(|l| l.lightmap.is_some() && l.flashlight_on)
             .map(|l| {
-               let p = &l.flashlight_profile;
+                let p = &l.flashlight_profile;
                 FlashlightSpec {
                     range: p.range,
                     falloff_k: p.falloff_k,
@@ -739,6 +781,7 @@ impl Engine {
                     world_tris: &self.world_tris,
                     world_bvh: Some(&self.world_bvh),
                     extra_tris,
+                    shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     lightmap,
                     pvs: active_pvs,
@@ -766,12 +809,16 @@ impl Engine {
                 &self.cfg,
             );
             if !self.shadow_decals.is_empty() {
-                self.fb.draw_shadow_decals(&self.shadow_decals, &render_cam, &self.cfg);
+                self.fb
+                    .draw_shadow_decals(&self.shadow_decals, &render_cam, &self.cfg);
             }
             if !extra_tris.is_empty() {
-                drawn += self
-                    .fb
-                    .draw_triangles(extra_tris, &self.world_textures, &render_cam, &self.cfg);
+                drawn += self.fb.draw_triangles(
+                    extra_tris,
+                    &self.world_textures,
+                    &render_cam,
+                    &self.cfg,
+                );
             }
             (clear_ms, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)
         };
@@ -795,7 +842,6 @@ impl Engine {
             render_ms: clear_ms + rast_ms,
         }
     }
-
 
     /// Completes the profiler record after the host presents the framebuffer.
     pub fn record_present_ms(&mut self, present_ms: f32) {
@@ -860,6 +906,30 @@ impl Engine {
     }
 }
 
+fn populate_wad_doors(entities: &mut EntityWorld, doors: &[wad::WadDoor]) {
+    entities.clear();
+    for door in doors {
+        let mesh_id = entities.add_mesh(DynamicMesh::from_tris(door.tris.clone()));
+        let mut ent = Entity::new(
+            mesh_id,
+            Transform::from_pos(door.closed_pos),
+            EntityMotion::Door {
+                closed_pos: door.closed_pos,
+                open_pos: door.open_pos,
+                speed: door.speed,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: door.auto_close_delay,
+                open_hold: 0.0,
+            },
+            true,
+        );
+        // Doors sit flush inside wall jambs; skipping decal raycasts avoids wasted CPU on large WADs.
+        ent.casts_shadow = false;
+        entities.spawn(ent);
+    }
+}
+
 fn populate_default_entities(
     entities: &mut EntityWorld,
     is_external_map: bool,
@@ -879,6 +949,14 @@ fn populate_default_entities(
     let crate_mesh = entities.add_mesh(DynamicMesh::box_mesh(
         Vec3::new(0.40, 0.40, 0.40),
         [184, 170, 146],
+    ));
+    let demo_door_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(0.94, 1.20, 0.14),
+        [136, 150, 168],
+    ));
+    let gate_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(2.40, 1.50, 0.18),
+        [136, 150, 168],
     ));
 
     if !in_playground {
@@ -904,6 +982,22 @@ fn populate_default_entities(
             },
             true,
         ));
+        // Vertical sliding door spanning the west-wall to SW-pillar archway.
+        let door_closed = Vec3::new(-5.0, 1.20, -1.5);
+        entities.spawn(Entity::new(
+            demo_door_mesh,
+            Transform::from_pos(door_closed),
+            EntityMotion::Door {
+                closed_pos: door_closed,
+                open_pos: Vec3::new(-5.0, 3.55, -1.5),
+                speed: 1.35,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: 4.0,
+                open_hold: 0.0,
+            },
+            true,
+        ));
     } else {
         entities.spawn(Entity::new(
             spinner_mesh,
@@ -915,6 +1009,21 @@ fn populate_default_entities(
                 base_y: 2.5,
             },
             false,
+        ));
+        let gate_closed = Vec3::new(0.0, 1.50, 10.0);
+        entities.spawn(Entity::new(
+            gate_mesh,
+            Transform::from_pos(gate_closed),
+            EntityMotion::Door {
+                closed_pos: gate_closed,
+                open_pos: Vec3::new(0.0, 4.40, 10.0),
+                speed: 1.2,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: 4.5,
+                open_hold: 0.0,
+            },
+            true,
         ));
     }
 }

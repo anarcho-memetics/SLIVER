@@ -550,7 +550,9 @@ pub fn encode_lightmap(atlas: &LightmapAtlas) -> Result<Vec<u8>, SlvgError> {
         .checked_mul(atlas.height)
         .ok_or(SlvgError::InvalidData("lightmap dimensions overflow"))?;
     if atlas.luxels.len() != expected_px {
-        return Err(SlvgError::InvalidData("lightmap luxel buffer length mismatch"));
+        return Err(SlvgError::InvalidData(
+            "lightmap luxel buffer length mismatch",
+        ));
     }
     let w_u32 = u32::try_from(atlas.width)
         .map_err(|_| SlvgError::InvalidData("lightmap width exceeds u32::MAX"))?;

@@ -3,6 +3,7 @@
 pub mod collision;
 pub mod controller;
 pub mod engine;
+pub mod entity;
 pub mod lighting;
 pub mod motion;
 pub mod perf;
@@ -13,4 +14,3 @@ pub mod slvg;
 pub mod stereo;
 pub mod view_bob;
 pub mod wad;
-pub mod entity;

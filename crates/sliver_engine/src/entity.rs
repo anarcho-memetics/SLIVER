@@ -97,10 +97,14 @@ impl ShadowMaskAtlas {
                     if area.abs() < 1e-5 {
                         continue;
                     }
-                    let min_x = (x0.min(x1).min(x2).floor() as isize).clamp(0, SHADOW_RES as isize - 1) as usize;
-                    let max_x = (x0.max(x1).max(x2).ceil() as isize).clamp(0, SHADOW_RES as isize - 1) as usize;
-                    let min_y = (y0.min(y1).min(y2).floor() as isize).clamp(0, SHADOW_RES as isize - 1) as usize;
-                    let max_y = (y0.max(y1).max(y2).ceil() as isize).clamp(0, SHADOW_RES as isize - 1) as usize;
+                    let min_x = (x0.min(x1).min(x2).floor() as isize)
+                        .clamp(0, SHADOW_RES as isize - 1) as usize;
+                    let max_x = (x0.max(x1).max(x2).ceil() as isize)
+                        .clamp(0, SHADOW_RES as isize - 1) as usize;
+                    let min_y = (y0.min(y1).min(y2).floor() as isize)
+                        .clamp(0, SHADOW_RES as isize - 1) as usize;
+                    let max_y = (y0.max(y1).max(y2).ceil() as isize)
+                        .clamp(0, SHADOW_RES as isize - 1) as usize;
 
                     for py in min_y..=max_y {
                         let sy = py as f32 + 0.5;
@@ -694,7 +698,10 @@ mod tests {
     #[test]
     fn frustum_culling_keeps_front_entity_and_skips_behind_camera() {
         let mut world = EntityWorld::new();
-        let box_id = world.add_mesh(DynamicMesh::box_mesh(Vec3::new(0.5, 0.5, 0.5), [200, 120, 80]));
+        let box_id = world.add_mesh(DynamicMesh::box_mesh(
+            Vec3::new(0.5, 0.5, 0.5),
+            [200, 120, 80],
+        ));
         world.spawn(Entity::new(
             box_id,
             Transform::from_pos(Vec3::new(0.0, 0.0, -5.0)),
@@ -727,7 +734,10 @@ mod tests {
     #[test]
     fn door_opens_holds_and_auto_closes() {
         let mut world = EntityWorld::new();
-        let mesh_id = world.add_mesh(DynamicMesh::box_mesh(Vec3::new(1.0, 1.5, 0.15), [140, 140, 150]));
+        let mesh_id = world.add_mesh(DynamicMesh::box_mesh(
+            Vec3::new(1.0, 1.5, 0.15),
+            [140, 140, 150],
+        ));
         let closed = Vec3::new(0.0, 1.5, 0.0);
         let open = Vec3::new(0.0, 4.0, 0.0);
         world.spawn(Entity::new(
@@ -765,7 +775,10 @@ mod tests {
         ] {
             let enc = oct_encode(dir);
             let dec = oct_decode(enc[0], enc[1]);
-            assert!((dec - dir).len() < 1e-4, "roundtrip mismatch for {dir:?}: {dec:?}");
+            assert!(
+                (dec - dir).len() < 1e-4,
+                "roundtrip mismatch for {dir:?}: {dec:?}"
+            );
         }
 
         let mesh = DynamicMesh::box_mesh(Vec3::new(0.5, 0.5, 0.5), [180, 180, 180]);

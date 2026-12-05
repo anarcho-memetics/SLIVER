@@ -1,10 +1,10 @@
 use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
 use sliver_baker::gouraud::{LightStepper16, RgbLightFp16, modulate_xrgb8888};
 use sliver_baker::lightmap::LightmapAtlas;
+use sliver_baker::pvs::PvsData;
 use sliver_math::{Bvh, Frustum, Vec3};
 use std::sync::Mutex;
 use std::thread;
-use sliver_baker::pvs::PvsData;
 
 /// Perspective-correct texture span length in pixels (Quake-style 16 px subdivision).
 const SPAN_SIZE: usize = 16;
@@ -493,12 +493,7 @@ impl Framebuffer {
 
     /// Renders multiplicative shadow decals using read-only depth-band testing against `inv_z`.
     /// Must be called after static world geometry and before dynamic entity meshes (`extra_tris`).
-    pub fn draw_shadow_decals(
-        &mut self,
-        decals: &[ShadowDecal],
-        cam: &Camera,
-        cfg: &RenderConfig,
-    ) {
+    pub fn draw_shadow_decals(&mut self, decals: &[ShadowDecal], cam: &Camera, cfg: &RenderConfig) {
         if decals.is_empty() || self.width == 0 || self.height == 0 || cfg.debug_slivers {
             return;
         }
@@ -544,7 +539,15 @@ impl Framebuffer {
                 let (clipped, count) = clip_near(verts[i0], verts[i1], verts[i2], cam.near);
                 for c in &clipped[..count] {
                     self.rasterize_shadow_decal_tri(
-                        c.0, c.1, c.2, cx, cy, focal, op256, decal.back_tol, &decal.mask,
+                        c.0,
+                        c.1,
+                        c.2,
+                        cx,
+                        cy,
+                        focal,
+                        op256,
+                        decal.back_tol,
+                        &decal.mask,
                     );
                 }
             }
@@ -847,7 +850,12 @@ impl Framebuffer {
             cy: hf * 0.5,
         };
         let flashlight = match self.flashlight {
-            Some(fl) if fl.range > 0.0 && fl.intensity > 0.0 && cfg.vertex_lighting && !cfg.debug_slivers => {
+            Some(fl)
+                if fl.range > 0.0
+                    && fl.intensity > 0.0
+                    && cfg.vertex_lighting
+                    && !cfg.debug_slivers =>
+            {
                 FlashlightParams {
                     enabled: true,
                     range_sq: fl.range * fl.range,
@@ -991,7 +999,8 @@ impl Framebuffer {
             } else {
                 cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri
             };
-            let use_specular = cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && n.y > 0.7;
+            let use_specular =
+                cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && n.y > 0.7;
             let use_flashlight = use_lightmap && flashlight.enabled;
             let nv = if use_specular || use_flashlight {
                 [n.dot(right), n.dot(up), n.dot(forward)]
@@ -1526,17 +1535,33 @@ fn rasterize_band<const USE_HIZ: bool>(
         } else {
             if tri.use_specular {
                 match (tri.need_fog, tri.use_gouraud) {
-                    (true, true) => scan_solid::<true, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (false, true) => scan_solid::<false, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (true, false) => scan_solid::<true, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (false, false) => scan_solid::<false, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec),
+                    (true, true) => {
+                        scan_solid::<true, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (false, true) => {
+                        scan_solid::<false, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (true, false) => {
+                        scan_solid::<true, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (false, false) => {
+                        scan_solid::<false, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
                 }
             } else {
                 match (tri.need_fog, tri.use_gouraud) {
-                    (true, true) => scan_solid::<true, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (false, true) => scan_solid::<false, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (true, false) => scan_solid::<true, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec),
-                    (false, false) => scan_solid::<false, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec),
+                    (true, true) => {
+                        scan_solid::<true, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (false, true) => {
+                        scan_solid::<false, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (true, false) => {
+                        scan_solid::<true, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
+                    (false, false) => {
+                        scan_solid::<false, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
+                    }
                 }
             }
         }
@@ -1554,45 +1579,283 @@ fn dispatch_textured<const LIGHTMAP: bool>(
 ) {
     if tri.use_specular {
         match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
-            (true, true, true) => scan_textured::<true, true, true, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false, true) => scan_textured::<true, false, true, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true, true) => scan_textured::<false, true, true, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false, true) => scan_textured::<false, false, true, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, true, false) => scan_textured::<true, true, false, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false, false) => scan_textured::<true, false, false, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true, false) => scan_textured::<false, true, false, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false, false) => scan_textured::<false, false, false, true, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
+            (true, true, true) => scan_textured::<true, true, true, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false, true) => scan_textured::<true, false, true, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true, true) => scan_textured::<false, true, true, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false, true) => scan_textured::<false, false, true, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, true, false) => scan_textured::<true, true, false, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false, false) => scan_textured::<true, false, false, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true, false) => scan_textured::<false, true, false, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false, false) => scan_textured::<false, false, false, true, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
         }
     } else {
         match (tex.pow2.is_some(), tri.need_fog, tri.use_gouraud) {
-            (true, true, true) => scan_textured::<true, true, true, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false, true) => scan_textured::<true, false, true, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true, true) => scan_textured::<false, true, true, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false, true) => scan_textured::<false, false, true, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, true, false) => scan_textured::<true, true, false, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false, false) => scan_textured::<true, false, false, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true, false) => scan_textured::<false, true, false, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false, false) => scan_textured::<false, false, false, false, LIGHTMAP>(band, y0, y1, tri, tex, ctx.lightmap, ctx.fog, ctx.spec, ctx.flashlight),
+            (true, true, true) => scan_textured::<true, true, true, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false, true) => scan_textured::<true, false, true, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true, true) => scan_textured::<false, true, true, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false, true) => scan_textured::<false, false, true, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, true, false) => scan_textured::<true, true, false, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false, false) => scan_textured::<true, false, false, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true, false) => scan_textured::<false, true, false, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false, false) => scan_textured::<false, false, false, false, LIGHTMAP>(
+                band,
+                y0,
+                y1,
+                tri,
+                tex,
+                ctx.lightmap,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
         }
     }
 }
 
 #[inline(always)]
-fn dispatch_solid_lm(band: &mut Band<'_>, y0: usize, y1: usize, tri: &ProjectedTri, ctx: RasterCtx<'_>) {
+fn dispatch_solid_lm(
+    band: &mut Band<'_>,
+    y0: usize,
+    y1: usize,
+    tri: &ProjectedTri,
+    ctx: RasterCtx<'_>,
+) {
     let lm = ctx.lightmap.unwrap();
     if tri.use_specular {
         match (tri.need_fog, tri.use_gouraud) {
-            (true, true) => scan_solid_lm::<true, true, true>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true) => scan_solid_lm::<false, true, true>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false) => scan_solid_lm::<true, false, true>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false) => scan_solid_lm::<false, false, true>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
+            (true, true) => scan_solid_lm::<true, true, true>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true) => scan_solid_lm::<false, true, true>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false) => scan_solid_lm::<true, false, true>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false) => scan_solid_lm::<false, false, true>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
         }
     } else {
         match (tri.need_fog, tri.use_gouraud) {
-            (true, true) => scan_solid_lm::<true, true, false>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, true) => scan_solid_lm::<false, true, false>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (true, false) => scan_solid_lm::<true, false, false>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
-            (false, false) => scan_solid_lm::<false, false, false>(band, y0, y1, tri, lm, ctx.fog, ctx.spec, ctx.flashlight),
+            (true, true) => scan_solid_lm::<true, true, false>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, true) => scan_solid_lm::<false, true, false>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (true, false) => scan_solid_lm::<true, false, false>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
+            (false, false) => scan_solid_lm::<false, false, false>(
+                band,
+                y0,
+                y1,
+                tri,
+                lm,
+                ctx.fog,
+                ctx.spec,
+                ctx.flashlight,
+            ),
         }
     }
 }
@@ -1845,7 +2108,10 @@ fn scan_solid_lm<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
                 fast_floor_i64(lmvz * z0 * 65536.0),
             );
             let mut lm_rgb0 = if tri.use_flashlight {
-                add_rgb256(base_rgb0, eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl))
+                add_rgb256(
+                    base_rgb0,
+                    eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                )
             } else {
                 base_rgb0
             };
@@ -1874,7 +2140,10 @@ fn scan_solid_lm<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
                         fast_floor_i64(lmvz_n * z1 * 65536.0),
                     );
                     let rgb1 = if tri.use_flashlight {
-                        add_rgb256(base1, eval_flashlight_view(end_x as f32 + 0.5, py, z1, tri.nv, fl))
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view(end_x as f32 + 0.5, py, z1, tri.nv, fl),
+                        )
                     } else {
                         base1
                     };
@@ -1891,7 +2160,10 @@ fn scan_solid_lm<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
                         fast_floor_i64(lmv1 * 65536.0),
                     );
                     let rgb1 = if tri.use_flashlight {
-                        add_rgb256(base1, eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1, tri.nv, fl))
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1, tri.nv, fl),
+                        )
                     } else {
                         base1
                     };
@@ -1988,7 +2260,13 @@ fn scan_solid_lm<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool, const SPEC: bool, const LIGHTMAP: bool>(
+fn scan_textured<
+    const POW2: bool,
+    const FOG: bool,
+    const GOURAUD: bool,
+    const SPEC: bool,
+    const LIGHTMAP: bool,
+>(
     band: &mut Band<'_>,
     y0: usize,
     y1: usize,
@@ -2045,7 +2323,10 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool, const S
                     fast_floor_i64(lmvz * z0 * 65536.0),
                 );
                 if tri.use_flashlight {
-                    add_rgb256(base, eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl))
+                    add_rgb256(
+                        base,
+                        eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                    )
                 } else {
                     base
                 }
@@ -2104,7 +2385,10 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool, const S
                             fast_floor_i64(lmvz_n * z1_span * 65536.0),
                         );
                         let rgb1 = if tri.use_flashlight {
-                            add_rgb256(base1, eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl))
+                            add_rgb256(
+                                base1,
+                                eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                            )
                         } else {
                             base1
                         };
@@ -2120,7 +2404,16 @@ fn scan_textured<const POW2: bool, const FOG: bool, const GOURAUD: bool, const S
                             fast_floor_i64(lmv1 * 65536.0),
                         );
                         let rgb1 = if tri.use_flashlight {
-                            add_rgb256(base1, eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1_span, tri.nv, fl))
+                            add_rgb256(
+                                base1,
+                                eval_flashlight_view(
+                                    (end_x - 1) as f32 + 0.5,
+                                    py,
+                                    z1_span,
+                                    tri.nv,
+                                    fl,
+                                ),
+                            )
                         } else {
                             base1
                         };
@@ -2366,7 +2659,11 @@ fn sample_shadow_mask_bilinear(mask: &[u8; 256], u_fp: i64, v_fp: i64) -> u32 {
 
 #[inline(always)]
 fn add_rgb256(a: (u32, u32, u32), b: (u32, u32, u32)) -> (u32, u32, u32) {
-    ((a.0 + b.0).min(256), (a.1 + b.1).min(256), (a.2 + b.2).min(256))
+    (
+        (a.0 + b.0).min(256),
+        (a.1 + b.1).min(256),
+        (a.2 + b.2).min(256),
+    )
 }
 
 #[inline(always)]
@@ -2490,7 +2787,12 @@ fn intersect_near(a: ClipVert, b: ClipVert, near: f32) -> ClipVert {
         a.rgb[1] + (b.rgb[1] - a.rgb[1]) * t,
         a.rgb[2] + (b.rgb[2] - a.rgb[2]) * t,
     ];
-    ClipVert { pos, uv, lm_uv, rgb }
+    ClipVert {
+        pos,
+        uv,
+        lm_uv,
+        rgb,
+    }
 }
 
 /// Clips a view-space triangle against the near plane (z = near), interpolating UVs.
@@ -2648,7 +2950,10 @@ mod tests {
                 .map(|&c| ((c >> 16) & 0xFF) as u64 + ((c >> 8) & 0xFF) as u64 + (c & 0xFF) as u64)
                 .sum()
         };
-        assert!(luma(&fb_st) > luma(&fb_off), "specular should brighten lit floor");
+        assert!(
+            luma(&fb_st) > luma(&fb_off),
+            "specular should brighten lit floor"
+        );
         assert_eq!(fb_st.color, fb_mt.color);
         assert_eq!(fb_st.inv_z, fb_mt.inv_z);
     }
@@ -2992,22 +3297,15 @@ mod tests {
 
         let mut fb = Framebuffer::new(160, 120);
         fb.clear_deferred([0, 0, 0]);
-        let drawn = fb.draw_triangles_bvh_lightmapped_pvs(
-            &tris,
-            None,
-            &[],
-            None,
-            Some(&pvs),
-            &cam,
-            &cfg,
-        );
+        let drawn =
+            fb.draw_triangles_bvh_lightmapped_pvs(&tris, None, &[], None, Some(&pvs), &cam, &cfg);
         assert_eq!(drawn, 1);
     }
 
     #[test]
     fn shadow_decal_darkens_receiving_surface_and_clips_over_dropoff() {
         // Left half: close platform at z = -3; right half: distant wall at z = -7 (drop-off).
-       let tris = [
+        let tris = [
             Tri::new(
                 Vec3::new(-2.0, -2.0, -3.0),
                 Vec3::new(0.0, -2.0, -3.0),
@@ -3065,8 +3363,14 @@ mod tests {
         let before_right = fb.color[right_px] & 0xFF;
 
         fb.draw_shadow_decals(&[decal], &cam, &cfg);
-        assert!((fb.color[left_px] & 0xFF) < before_left - 25, "receiving surface must darken");
-        assert_eq!(fb.color[right_px] & 0xFF, before_right, "drop-off behind edge must not darken");
+        assert!(
+            (fb.color[left_px] & 0xFF) < before_left - 25,
+            "receiving surface must darken"
+        );
+        assert_eq!(
+            fb.color[right_px] & 0xFF,
+            before_right,
+            "drop-off behind edge must not darken"
+        );
     }
-
 }

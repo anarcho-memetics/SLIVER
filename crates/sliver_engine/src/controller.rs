@@ -121,16 +121,7 @@ fn move_body(
 ) -> Vec3 {
     if let Some(bvh) = bvh {
         move_sphere_bvh_extra(
-            tris,
-            bvh,
-            extra_tris,
-            cand_buf,
-            pos,
-            radius,
-            vel,
-            dt,
-            prev,
-            out,
+            tris, bvh, extra_tris, cand_buf, pos, radius, vel, dt, prev, out,
         )
     } else {
         move_sphere(tris, pos, radius, vel, dt, prev, out)

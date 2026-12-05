@@ -131,6 +131,11 @@ impl App {
                 let mode = self.engine.cycle_sbs_distortion();
                 println!("SBS lens warp: {mode}");
             }
+            KeyCode::KeyR | KeyCode::Enter => {
+                if self.engine.trigger_nearby_door() {
+                    println!("Door triggered");
+                }
+            }
             KeyCode::F9 => {
                 let on = self.engine.toggle_perf();
                 println!("Perf monitor: {}", if on { "ON" } else { "OFF" });
@@ -142,9 +147,7 @@ impl App {
                     let th = if self.scale_2x { H * 2 } else { H } as u32;
                     display.window.set_decorations(!self.scale_2x);
                     display.window.set_resizable(!self.scale_2x);
-                    let _ = display
-                        .window
-                        .request_inner_size(PhysicalSize::new(tw, th));
+                    let _ = display.window.request_inner_size(PhysicalSize::new(tw, th));
                     if self.scale_2x {
                         display
                             .window
@@ -251,7 +254,9 @@ impl App {
         if self.fps_timer >= 0.35 {
             let fps = self.fps_frames as f32 / self.fps_timer;
             let avg_render_ms = self.render_ms_acc / self.fps_frames as f32;
-            let title = self.engine.format_title(fps, avg_render_ms, report.drawn_tris);
+            let title = self
+                .engine
+                .format_title(fps, avg_render_ms, report.drawn_tris);
             display.window.set_title(&title);
             if self.scale_2x {
                 println!("{title}");
@@ -501,8 +506,8 @@ fn main() {
     engine.stereo.enabled = start_sbs;
 
     println!(
-        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | Esc quit"
-     );
+        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | Esc quit"
+    );
 
     let event_loop = EventLoop::new().expect("Failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
