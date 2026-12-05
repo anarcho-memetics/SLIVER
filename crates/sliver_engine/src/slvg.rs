@@ -5,7 +5,8 @@ use crate::controller::WalkConfig;
 use crate::engine::World;
 use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints};
 use crate::motion::ContactResponse;
-use crate::scene::{SKY_TEX, Texture, Tri};
+use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use crate::wad::WadDoor;
 use sliver_baker::pvs::{PvsConfig, PvsData, PvsTriInput, bake_pvs};
 use sliver_baker::slvg::{
     CHUNK_BAKE, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_LMAP, CHUNK_META, CHUNK_PVS, CHUNK_TEXS,
@@ -15,6 +16,9 @@ use sliver_baker::slvg::{
 };
 use sliver_math::Vec3;
 use std::path::Path;
+
+/// Optional chunk storing dynamic sliding doors extracted from WAD sectors.
+const CHUNK_DOOR: [u8; 4] = *b"DOOR";
 
 /// Ready-to-run scene produced either by baking a `World` or by loading a `.slvg` archive.
 pub struct BakedScene {
@@ -31,6 +35,7 @@ pub struct BakedScene {
     pub walk_cfg: WalkConfig,
     pub lighting: Option<SceneLighting>,
     pub pvs: Option<PvsData>,
+    pub doors: Vec<WadDoor>,
 }
 
 impl BakedScene {
@@ -104,6 +109,7 @@ impl BakedScene {
             walk_cfg: world.walk_cfg,
             lighting,
             pvs,
+            doors: world.doors,
         }
     }
 }
@@ -129,6 +135,9 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
     if let Some(pvs) = scene.pvs.as_ref() {
         let pvs_bytes = encode_pvs(pvs)?;
         aw.push_chunk(CHUNK_PVS, &pvs_bytes)?;
+    }
+    if !scene.doors.is_empty() {
+        aw.push_chunk(CHUNK_DOOR, &encode_doors(&scene.doors)?)?;
     }
 
     Ok(aw.finish())
@@ -173,6 +182,23 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         }
         None => None,
     };
+    let doors = match archive.chunk(CHUNK_DOOR) {
+        Some(door_bytes) => {
+            let decoded = decode_doors(door_bytes)?;
+            for d in &decoded {
+                for t in &d.tris {
+                    if t.tex_id != NO_TEX
+                        && t.tex_id != SKY_TEX
+                        && usize::from(t.tex_id) >= textures.len()
+                    {
+                        return Err(SlvgError::InvalidData("door tex_id out of bounds"));
+                    }
+                }
+            }
+            decoded
+        }
+        None => Vec::new(),
+    };
 
     Ok(BakedScene {
         name: meta.name,
@@ -188,6 +214,7 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         walk_cfg: meta.walk_cfg,
         lighting,
         pvs,
+        doors,
     })
 }
 
@@ -383,16 +410,14 @@ fn decode_textures(bytes: &[u8]) -> Result<Vec<Texture>, SlvgError> {
 
 const RENDER_TRI_BYTES: usize = 75;
 
-fn encode_render_tris(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
+fn write_render_tris(w: &mut SlvgWriter, tris: &[Tri]) -> Result<(), SlvgError> {
     let count =
         u32::try_from(tris.len()).map_err(|_| SlvgError::InvalidData("too many render tris"))?;
-    let mut w = SlvgWriter::with_capacity(4 + tris.len() * RENDER_TRI_BYTES);
     w.write_u32(count);
-
     for t in tris {
-        write_vec3(&mut w, t.p0);
-        write_vec3(&mut w, t.p1);
-        write_vec3(&mut w, t.p2);
+        write_vec3(w, t.p0);
+        write_vec3(w, t.p1);
+        write_vec3(w, t.p2);
         w.write_f32(t.uv0[0]);
         w.write_f32(t.uv0[1]);
         w.write_f32(t.uv1[0]);
@@ -406,11 +431,16 @@ fn encode_render_tris(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
         w.write_u8(t.light);
         w.write_u16(t.tex_id);
     }
+    Ok(())
+}
+
+fn encode_render_tris(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
+    let mut w = SlvgWriter::with_capacity(4 + tris.len() * RENDER_TRI_BYTES);
+    write_render_tris(&mut w, tris)?;
     Ok(w.into_bytes())
 }
 
-fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
-    let mut r = SlvgReader::new(bytes);
+fn read_render_tris(r: &mut SlvgReader<'_>) -> Result<Vec<Tri>, SlvgError> {
     let count = r.read_u32()? as usize;
     let min_bytes = count
         .checked_mul(RENDER_TRI_BYTES)
@@ -421,9 +451,9 @@ fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
 
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let p0 = read_vec3(&mut r)?;
-        let p1 = read_vec3(&mut r)?;
-        let p2 = read_vec3(&mut r)?;
+        let p0 = read_vec3(r)?;
+        let p1 = read_vec3(r)?;
+        let p2 = read_vec3(r)?;
         let uv0 = [r.read_f32()?, r.read_f32()?];
         let uv1 = [r.read_f32()?, r.read_f32()?];
         let uv2 = [r.read_f32()?, r.read_f32()?];
@@ -449,6 +479,53 @@ fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
             light,
             tex_id,
             is_sliver: false,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let out = read_render_tris(&mut r)?;
+    r.finish()?;
+    Ok(out)
+}
+
+fn encode_doors(doors: &[WadDoor]) -> Result<Vec<u8>, SlvgError> {
+    let count = u32::try_from(doors.len()).map_err(|_| SlvgError::InvalidData("too many doors"))?;
+    let tri_total: usize = doors.iter().map(|d| d.tris.len()).sum();
+    let mut w = SlvgWriter::with_capacity(4 + doors.len() * 36 + tri_total * RENDER_TRI_BYTES);
+    w.write_u32(count);
+    for d in doors {
+        write_vec3(&mut w, d.closed_pos);
+        write_vec3(&mut w, d.open_pos);
+        w.write_f32(d.speed);
+        w.write_f32(d.auto_close_delay);
+        write_render_tris(&mut w, &d.tris)?;
+    }
+    Ok(w.into_bytes())
+}
+
+fn decode_doors(bytes: &[u8]) -> Result<Vec<WadDoor>, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let count = r.read_u32()? as usize;
+    let min_bytes = count.checked_mul(36).ok_or(SlvgError::UnexpectedEof)?;
+    if r.remaining() < min_bytes {
+        return Err(SlvgError::UnexpectedEof);
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let closed_pos = read_vec3(&mut r)?;
+        let open_pos = read_vec3(&mut r)?;
+        let speed = r.read_f32()?;
+        let auto_close_delay = r.read_f32()?;
+        let tris = read_render_tris(&mut r)?;
+        out.push(WadDoor {
+            tris,
+            closed_pos,
+            open_pos,
+            speed,
+            auto_close_delay,
         });
     }
     r.finish()?;
@@ -532,5 +609,28 @@ mod tests {
             eng_slvg.framebuffer(),
             "flashlight-OFF frame must match bit-for-bit"
         );
+    }
+
+    #[test]
+    fn slvg_roundtrips_wad_doors() {
+        let mut baked = BakedScene::from_world(World::demo_room());
+        baked.doors.push(WadDoor {
+            tris: vec![Tri::new(
+                Vec3::new(-0.5, -1.0, 0.0),
+                Vec3::new(0.5, -1.0, 0.0),
+                Vec3::new(0.5, 1.0, 0.0),
+                [140, 150, 160],
+            )],
+            closed_pos: Vec3::new(1.0, 1.0, -2.0),
+            open_pos: Vec3::new(1.0, 3.0, -2.0),
+            speed: 1.25,
+            auto_close_delay: 4.0,
+        });
+        let bytes = save_slvg(&baked).expect("save_slvg with doors should succeed");
+        let loaded = load_slvg(&bytes).expect("load_slvg with doors should succeed");
+        assert_eq!(loaded.doors.len(), 1);
+        assert_eq!(loaded.doors[0].closed_pos, baked.doors[0].closed_pos);
+        assert_eq!(loaded.doors[0].open_pos, baked.doors[0].open_pos);
+        assert_eq!(loaded.doors[0].tris.len(), 1);
     }
 }

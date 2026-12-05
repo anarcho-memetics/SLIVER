@@ -200,12 +200,12 @@ pub fn bake_pvs(tris: &[PvsTriInput], extra_seeds: &[[f32; 3]], cfg: PvsConfig) 
 
     let mut buckets: HashMap<(usize, usize, usize), Vec<[f32; 3]>> = HashMap::new();
     for &p in &walkable {
-        let gx = (((p[0] - origin[0]) / cell_xz).floor() as isize).clamp(0, dx as isize - 1)
-            as usize;
+        let gx =
+            (((p[0] - origin[0]) / cell_xz).floor() as isize).clamp(0, dx as isize - 1) as usize;
         let gy =
             (((p[1] - origin[1]) / cell_y).floor() as isize).clamp(0, dy as isize - 1) as usize;
-        let gz = (((p[2] - origin[2]) / cell_xz).floor() as isize).clamp(0, dz as isize - 1)
-            as usize;
+        let gz =
+            (((p[2] - origin[2]) / cell_xz).floor() as isize).clamp(0, dz as isize - 1) as usize;
         buckets.entry((gx, gy, gz)).or_default().push(p);
     }
 
@@ -711,7 +711,8 @@ fn dilate_visible_neighbors(
                                 continue;
                             }
                             let b = row_b as usize;
-                            if cells_have_mutual_los(bvh, &jobs[a].viewpoints, &jobs[b].viewpoints) {
+                            if cells_have_mutual_los(bvh, &jobs[a].viewpoints, &jobs[b].viewpoints)
+                            {
                                 let off_a = a * row_words;
                                 let off_b = b * row_words;
                                 if jobs[b].single_pocket {
@@ -1022,7 +1023,14 @@ impl PvsBvh {
         let mut best_tri = u32::MAX;
         let mut stack = [0usize; 64];
         let mut sp = 0usize;
-        ray_aabb_hit(orig, inv_dir, self.nodes[0].bmin, self.nodes[0].bmax, t_min, best_t)?;
+        ray_aabb_hit(
+            orig,
+            inv_dir,
+            self.nodes[0].bmin,
+            self.nodes[0].bmax,
+            t_min,
+            best_t,
+        )?;
         stack[sp] = 0;
         sp += 1;
 
@@ -1097,7 +1105,16 @@ impl PvsBvh {
         let inv_dir = safe_inv_dir(dir);
         let mut stack = [0usize; 64];
         let mut sp = 0usize;
-        if ray_aabb_hit(orig, inv_dir, self.nodes[0].bmin, self.nodes[0].bmax, t_min, t_max).is_none() {
+        if ray_aabb_hit(
+            orig,
+            inv_dir,
+            self.nodes[0].bmin,
+            self.nodes[0].bmax,
+            t_min,
+            t_max,
+        )
+        .is_none()
+        {
             return false;
         }
         stack[sp] = 0;
@@ -1252,7 +1269,15 @@ mod tests {
         });
     }
 
-    fn push_closed_room(out: &mut Vec<PvsTriInput>, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32) {
+    fn push_closed_room(
+        out: &mut Vec<PvsTriInput>,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        z0: f32,
+        z1: f32,
+    ) {
         // Floor (+Y)
         push_quad(out, [x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0]);
         // Ceiling (-Y)
@@ -1275,7 +1300,11 @@ mod tests {
         let room_a_end = tris.len();
         push_closed_room(&mut tris, 12.0, 18.0, 0.0, 4.0, 0.0, 6.0);
 
-        let pvs = bake_pvs(&tris, &[[3.0, 1.5, 3.0], [15.0, 1.5, 3.0]], PvsConfig::default());
+        let pvs = bake_pvs(
+            &tris,
+            &[[3.0, 1.5, 3.0], [15.0, 1.5, 3.0]],
+            PvsConfig::default(),
+        );
         pvs.validate().unwrap();
 
         let row_a = pvs.row_for_pos([3.0, 1.5, 3.0]).expect("room A cell");
@@ -1283,12 +1312,18 @@ mod tests {
 
         // Room A sees all of Room A and zero triangles of Room B.
         for i in 0..room_a_end {
-            assert!(PvsData::is_tri_visible(row_a, i), "room A missing own tri {i}");
+            assert!(
+                PvsData::is_tri_visible(row_a, i),
+                "room A missing own tri {i}"
+            );
             assert!(!PvsData::is_tri_visible(row_b, i), "room B leaked tri {i}");
         }
         for i in room_a_end..tris.len() {
             assert!(!PvsData::is_tri_visible(row_a, i), "room A leaked tri {i}");
-            assert!(PvsData::is_tri_visible(row_b, i), "room B missing own tri {i}");
+            assert!(
+                PvsData::is_tri_visible(row_b, i),
+                "room B missing own tri {i}"
+            );
         }
     }
 
@@ -1296,18 +1331,45 @@ mod tests {
     fn doorway_exposes_large_back_wall_even_when_corners_are_occluded() {
         let mut tris = Vec::new();
         // Long hall x in [0, 12], z in [-6, 6] split at x = 6 by a wall with a narrow 1.2 m doorway.
-        push_quad(&mut tris, [0.0, 0.0, -6.0], [0.0, 0.0, 6.0], [12.0, 0.0, 6.0], [12.0, 0.0, -6.0]);
+        push_quad(
+            &mut tris,
+            [0.0, 0.0, -6.0],
+            [0.0, 0.0, 6.0],
+            [12.0, 0.0, 6.0],
+            [12.0, 0.0, -6.0],
+        );
         // Left & right divider panels at x = 6 leaving z in [-0.6, 0.6] open.
-        push_quad(&mut tris, [6.0, 0.0, -6.0], [6.0, 0.0, -0.6], [6.0, 4.0, -0.6], [6.0, 4.0, -6.0]);
-        push_quad(&mut tris, [6.0, 0.0, 0.6], [6.0, 0.0, 6.0], [6.0, 4.0, 6.0], [6.0, 4.0, 0.6]);
+        push_quad(
+            &mut tris,
+            [6.0, 0.0, -6.0],
+            [6.0, 0.0, -0.6],
+            [6.0, 4.0, -0.6],
+            [6.0, 4.0, -6.0],
+        );
+        push_quad(
+            &mut tris,
+            [6.0, 0.0, 0.6],
+            [6.0, 0.0, 6.0],
+            [6.0, 4.0, 6.0],
+            [6.0, 4.0, 0.6],
+        );
         // Huge 12 m back wall at x = 12 facing -X: its corners are completely behind the divider.
         let back_wall_start = tris.len();
-        push_quad(&mut tris, [12.0, 0.0, -6.0], [12.0, 0.0, 6.0], [12.0, 4.0, 6.0], [12.0, 4.0, -6.0]);
+        push_quad(
+            &mut tris,
+            [12.0, 0.0, -6.0],
+            [12.0, 0.0, 6.0],
+            [12.0, 4.0, 6.0],
+            [12.0, 4.0, -6.0],
+        );
 
         let pvs = bake_pvs(&tris, &[[2.0, 1.5, 0.0]], PvsConfig::default());
         let row = pvs.row_for_pos([2.0, 1.5, 0.0]).expect("front cell");
         let sees_back = (back_wall_start..tris.len()).any(|i| PvsData::is_tri_visible(row, i));
-        assert!(sees_back, "back wall strip visible through doorway must be in PVS");
+        assert!(
+            sees_back,
+            "back wall strip visible through doorway must be in PVS"
+        );
     }
 
     #[test]
@@ -1328,8 +1390,14 @@ mod tests {
         let row_left = pvs.row_for_pos([4.2, 1.5, 2.5]).expect("left pocket");
         let row_right = pvs.row_for_pos([5.8, 1.5, 2.5]).expect("right pocket");
 
-        assert!(PvsData::is_tri_visible(row_left, 0), "left room floor must remain visible");
-        assert!(PvsData::is_tri_visible(row_right, split), "right room floor must remain visible");
+        assert!(
+            PvsData::is_tri_visible(row_left, 0),
+            "left room floor must remain visible"
+        );
+        assert!(
+            PvsData::is_tri_visible(row_right, split),
+            "right room floor must remain visible"
+        );
     }
 
     #[test]
@@ -1395,7 +1463,13 @@ mod tests {
         let mut bitsets = vec![0b01001, 0b00001];
         close_coplanar_and_sky(&tris, 2, 1, &mut bitsets);
 
-        assert_eq!(bitsets[0], 0b11011, "must close coplanar quad + all sky without turning corner");
-        assert_eq!(bitsets[1], 0b00011, "indoor row must close coplanar quad without pulling in sky");
+        assert_eq!(
+            bitsets[0], 0b11011,
+            "must close coplanar quad + all sky without turning corner"
+        );
+        assert_eq!(
+            bitsets[1], 0b00011,
+            "indoor row must close coplanar quad without pulling in sky"
+        );
     }
 }

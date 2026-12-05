@@ -152,7 +152,13 @@ impl Bvh {
     }
 
     /// Returns the nearest hit distance `t` in `[t_min, t_max]`, if any.
-    pub fn closest_hit(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> Option<f32> {
+    pub fn closest_hit(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<f32> {
         let o = Vec3::from_array(origin);
         let d = Vec3::from_array(dir);
         let best = std::cell::Cell::new(f32::INFINITY);
@@ -221,11 +227,22 @@ mod tests {
     #[test]
     fn bvh_closest_hit_returns_nearest_plane() {
         let mut tris = wall_quad_at_x0();
-        tris.push(Triangle::new([3.0, 0.0, -5.0], [3.0, 4.0, -5.0], [3.0, 4.0, 5.0]));
-        tris.push(Triangle::new([3.0, 0.0, -5.0], [3.0, 4.0, 5.0], [3.0, 0.0, 5.0]));
+        tris.push(Triangle::new(
+            [3.0, 0.0, -5.0],
+            [3.0, 4.0, -5.0],
+            [3.0, 4.0, 5.0],
+        ));
+        tris.push(Triangle::new(
+            [3.0, 0.0, -5.0],
+            [3.0, 4.0, 5.0],
+            [3.0, 0.0, 5.0],
+        ));
         let bvh = Bvh::build(tris);
         let t = bvh.closest_hit([-2.0, 1.0, 0.0], [1.0, 0.0, 0.0], 1e-4, 100.0);
         assert!((t.unwrap() - 2.0).abs() < 1e-4);
-        assert!(bvh.closest_hit([-2.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 1e-4, 100.0).is_none());
+        assert!(
+            bvh.closest_hit([-2.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 1e-4, 100.0)
+                .is_none()
+        );
     }
 }

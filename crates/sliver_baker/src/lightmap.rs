@@ -10,6 +10,16 @@ use crate::raycast::{Bvh, dot3, sub3};
 /// Sentinel UV coordinate marking triangles without a lightmap chart (e.g. sky or degenerate).
 pub const UNMAPPED_LM_UV: [[f32; 2]; 3] = [[-1.0, -1.0]; 3];
 
+/// Linear RGB contrast threshold against 8-neighbors that triggers adaptive 2x2 RGSS supersampling.
+const EDGE_AA_THRESHOLD: f32 = 0.06;
+/// Rotated-grid 2x2 sub-luxel offsets (breaks axis-aligned staircase aliasing on diagonal shadows).
+const RGSS_OFFSETS: [(f32, f32); 4] = [
+    (-0.375, -0.125),
+    (0.125, -0.375),
+    (0.375, 0.125),
+    (-0.125, 0.375),
+];
+
 /// Input triangle geometry for offline lightmap baking.
 #[derive(Debug, Clone, Copy)]
 pub struct LightmapTriInput {
@@ -37,7 +47,7 @@ pub struct LightmapConfig {
 impl Default for LightmapConfig {
     fn default() -> Self {
         Self {
-            luxel_size: 0.25,
+            luxel_size: 0.15,
             max_chart_dim: 64,
             atlas_width: 1024,
             soft_threshold: 0.85,
@@ -261,7 +271,10 @@ fn bake_single_chart(
     bake_cfg: BakeConfig,
     soft_threshold: f32,
 ) -> Vec<u32> {
-    let mut out = vec![0u32; plan.chart_w * plan.chart_h];
+    let w = plan.chart_w;
+    let h = plan.chart_h;
+    let total = w * h;
+    let mut out = vec![0u32; total];
     let centroid = [
         (tri.p[0][0] + tri.p[1][0] + tri.p[2][0]) * (1.0 / 3.0),
         (tri.p[0][1] + tri.p[1][1] + tri.p[2][1]) * (1.0 / 3.0),
@@ -270,11 +283,15 @@ fn bake_single_chart(
 
     let plane_d = dot3(tri.p[0], tri.normal);
     let max_extrap = plan.step_u.max(plan.step_v) * 1.5;
+    let lift = 0.025f32;
+    let mut raw_rgb = vec![[0.0f32; 3]; total];
+    let mut sample_pos = vec![[0.0f32; 3]; total];
 
-    for ly in 0..plan.chart_h {
+    // Pass 1: base center evaluation per luxel.
+    for ly in 0..h {
         let v = plan.v_origin + (ly as f32 - 1.0) * plan.step_v;
-        let row_off = ly * plan.chart_w;
-        for lx in 0..plan.chart_w {
+        let row_off = ly * w;
+        for lx in 0..w {
             let u = plan.u_origin + (lx as f32 - 1.0) * plan.step_u;
             let sample_p = resolve_chart_sample_pos(
                 tri.p,
@@ -290,7 +307,7 @@ fn bake_single_chart(
                 bvh,
             );
 
-            let mut rgb = eval_point_static_rgb(
+            let rgb = eval_point_static_rgb(
                 graph,
                 indirect_rgb,
                 bvh,
@@ -300,18 +317,160 @@ fn bake_single_chart(
                 tri.normal,
                 bake_cfg,
             );
-            rgb[0] += tri.ambient_floor;
-            rgb[1] += tri.ambient_floor;
-            rgb[2] += tri.ambient_floor;
+            sample_pos[row_off + lx] = sample_p;
+            raw_rgb[row_off + lx] = rgb;
+        }
+    }
 
+    // Pass 2: adaptive 2x2 RGSS refinement only on shadow / high-contrast edges.
+    let mut aa_rgb = raw_rgb.clone();
+    for ly in 0..h {
+        let v = plan.v_origin + (ly as f32 - 1.0) * plan.step_v;
+        let y0 = ly.saturating_sub(1);
+        let y1 = (ly + 1).min(h - 1);
+        for lx in 0..w {
+            let idx = ly * w + lx;
+            let c_rgb = raw_rgb[idx];
+            let x0 = lx.saturating_sub(1);
+            let x1 = (lx + 1).min(w - 1);
+
+            let mut is_edge = false;
+            'nb: for ny in y0..=y1 {
+                let nrow = ny * w;
+                for nx in x0..=x1 {
+                    if rgb_max_diff(c_rgb, raw_rgb[nrow + nx]) > EDGE_AA_THRESHOLD {
+                        is_edge = true;
+                        break 'nb;
+                    }
+                }
+            }
+            if !is_edge {
+                continue;
+            }
+
+            let u = plan.u_origin + (lx as f32 - 1.0) * plan.step_u;
+            let cp = sample_pos[idx];
+            let lifted_c = [
+                cp[0] + tri.normal[0] * lift,
+                cp[1] + tri.normal[1] * lift,
+                cp[2] + tri.normal[2] * lift,
+            ];
+            let mut acc = c_rgb;
+            for &(ou, ov) in &RGSS_OFFSETS {
+                let sub_p = resolve_chart_sample_pos(
+                    tri.p,
+                    tri.normal,
+                    plan.t_axis,
+                    plan.b_axis,
+                    plan.tri_uv2d,
+                    centroid,
+                    plane_d,
+                    u + ou * plan.step_u,
+                    v + ov * plan.step_v,
+                    max_extrap,
+                    bvh,
+                );
+                let lifted_s = [
+                    sub_p[0] + tri.normal[0] * lift,
+                    sub_p[1] + tri.normal[1] * lift,
+                    sub_p[2] + tri.normal[2] * lift,
+                ];
+                let s_rgb = if seg_clear(bvh, lifted_c, lifted_s) {
+                    eval_point_static_rgb(
+                        graph,
+                        indirect_rgb,
+                        bvh,
+                        sky_bvh,
+                        lights,
+                        sub_p,
+                        tri.normal,
+                        bake_cfg,
+                    )
+                } else {
+                    c_rgb
+                };
+                acc[0] += s_rgb[0];
+                acc[1] += s_rgb[1];
+                acc[2] += s_rgb[2];
+            }
+            aa_rgb[idx] = [acc[0] * 0.2, acc[1] * 0.2, acc[2] * 0.2];
+        }
+    }
+
+    // Pass 3: visibility-guarded 3x3 smoothing in linear space, then soft-compress & pack.
+    for ly in 0..h {
+        let y0 = ly.saturating_sub(1);
+        let y1 = (ly + 1).min(h - 1);
+        for lx in 0..w {
+            let idx = ly * w + lx;
+            let c_rgb = aa_rgb[idx];
+            let cp = sample_pos[idx];
+            let lifted_c = [
+                cp[0] + tri.normal[0] * lift,
+                cp[1] + tri.normal[1] * lift,
+                cp[2] + tri.normal[2] * lift,
+            ];
+            let x0 = lx.saturating_sub(1);
+            let x1 = (lx + 1).min(w - 1);
+
+            let mut sum = [c_rgb[0] * 6.0, c_rgb[1] * 6.0, c_rgb[2] * 6.0];
+            let mut w_sum = 6.0f32;
+            for ny in y0..=y1 {
+                let dy = ny.abs_diff(ly);
+                let nrow = ny * w;
+                for nx in x0..=x1 {
+                    let dx = nx.abs_diff(lx);
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nidx = nrow + nx;
+                    let n_rgb = aa_rgb[nidx];
+                    if rgb_max_diff(c_rgb, n_rgb) > 0.02 {
+                        let np = sample_pos[nidx];
+                        let lifted_n = [
+                            np[0] + tri.normal[0] * lift,
+                            np[1] + tri.normal[1] * lift,
+                            np[2] + tri.normal[2] * lift,
+                        ];
+                        if !seg_clear(bvh, lifted_c, lifted_n) {
+                            continue;
+                        }
+                    }
+                    let wt = if dx + dy == 1 { 2.0f32 } else { 1.0f32 };
+                    sum[0] += n_rgb[0] * wt;
+                    sum[1] += n_rgb[1] * wt;
+                    sum[2] += n_rgb[2] * wt;
+                    w_sum += wt;
+                }
+            }
+            let inv_w = 1.0 / w_sum;
+            let rgb = [
+                sum[0] * inv_w + tri.ambient_floor,
+                sum[1] * inv_w + tri.ambient_floor,
+                sum[2] * inv_w + tri.ambient_floor,
+            ];
             let comp = soft_compress_rgb(rgb, soft_threshold);
             let r = u32::from(quantize_light_u8(comp[0]));
             let g = u32::from(quantize_light_u8(comp[1]));
             let b = u32::from(quantize_light_u8(comp[2]));
-            out[row_off + lx] = (r << 16) | (g << 8) | b;
+            out[idx] = (r << 16) | (g << 8) | b;
         }
     }
     out
+}
+
+#[inline]
+fn rgb_max_diff(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0])
+        .abs()
+        .max((a[1] - b[1]).abs())
+        .max((a[2] - b[2]).abs())
+}
+
+#[inline]
+fn seg_clear(bvh: &Bvh, a: [f32; 3], b: [f32; 3]) -> bool {
+    let d = sub3(b, a);
+    dot3(d, d) <= 1e-6 || bvh.has_line_of_sight(a, b)
 }
 
 /// Resolves the 3D world-space sample point for a chart luxel at `(u, v)`.
@@ -511,7 +670,13 @@ mod tests {
             },
         };
         let cfg = BakeConfig::default();
-        let indirect = bake_graph_static(&mut graph, &bvh, std::slice::from_ref(&lamp), &[[0.8; 3]], cfg);
+        let indirect = bake_graph_static(
+            &mut graph,
+            &bvh,
+            std::slice::from_ref(&lamp),
+            &[[0.8; 3]],
+            cfg,
+        );
 
         let atlas = bake_lightmap_atlas(
             &floor,
@@ -538,7 +703,76 @@ mod tests {
             uv[0][1] * 0.5 + uv[1][1] * 0.25 + uv[2][1] * 0.25,
         ];
         let lit = sample(uv_under_lamp);
-       let shd = sample(uv[2]);
+        let shd = sample(uv[2]);
         assert!(lit > shd + 80, "expected lit ({lit}) >> shadowed ({shd})");
+    }
+
+    #[test]
+    fn diagonal_shadow_has_antialiased_edge_without_wall_bleed() {
+        // 8x8 m floor with a corner wall casting a ~45 deg diagonal shadow across the open floor.
+        let floor = [
+            LightmapTriInput {
+                p: [[-4.0, 0.0, -4.0], [-4.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
+                normal: [0.0, 1.0, 0.0],
+                ambient_floor: 0.02,
+                skip: false,
+            },
+            LightmapTriInput {
+                p: [[-4.0, 0.0, -4.0], [4.0, 0.0, 4.0], [4.0, 0.0, -4.0]],
+                normal: [0.0, 1.0, 0.0],
+                ambient_floor: 0.02,
+                skip: false,
+            },
+        ];
+        // Wall along x = 0 from z = -4 to z = 0 casts a diagonal shadow into (+x, +z) from (-2, 2.5, -2).
+        let blocker = vec![
+            Triangle::new([0.0, 0.0, -4.0], [0.0, 3.0, -4.0], [0.0, 3.0, 0.0]),
+            Triangle::new([0.0, 0.0, -4.0], [0.0, 3.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let bvh = Bvh::build(blocker);
+
+        let mut gb = GraphBuilder::new();
+        gb.add_node([-2.0, 1.5, -2.0]);
+        let mut graph = gb.build();
+
+        let lamp = StaticLight {
+            pos: [-2.0, 2.5, -2.0],
+            dir: [0.0, -1.0, 0.0],
+            profile: LightProfile {
+                range: 14.0,
+                falloff_k: 0.12,
+                f_range: 1.0 / (1.0 + 0.12 * 196.0),
+                cos_outer: -1.0,
+                cos_inner: -1.0,
+                cos_search: -1.0,
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.0,
+            },
+        };
+        let cfg = BakeConfig::default();
+        let indirect =
+            bake_graph_static(&mut graph, &bvh, std::slice::from_ref(&lamp), &[[0.5; 3]], cfg);
+        let atlas = bake_lightmap_atlas(
+            &floor,
+            &graph,
+            &indirect,
+            &bvh,
+            None,
+            &[lamp],
+            cfg,
+            LightmapConfig::default(),
+        );
+
+        // Count intermediate luxel values along the cast diagonal penumbra (strictly between dark & lit).
+        let mid_count = atlas
+            .luxels
+            .iter()
+            .map(|&c| c & 0xFF)
+            .filter(|&b| b > 25 && b < 140)
+            .count();
+        assert!(
+            mid_count >= 12,
+            "expected smooth antialiased penumbra luxels, found only {mid_count}"
+        );
     }
 }

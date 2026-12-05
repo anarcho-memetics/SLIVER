@@ -301,12 +301,7 @@ fn ortho_basis(dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// When `sky_bvh` is provided (e.g. WAD `F_SKY1`), the ray must actually hit a sky surface so
 /// leaks into the map void never receive sunlight.
 #[inline]
-fn ray_reaches_sky(
-    bvh: &Bvh,
-    sky_bvh: Option<&Bvh>,
-    origin: [f32; 3],
-    dir_unit: [f32; 3],
-) -> bool {
+fn ray_reaches_sky(bvh: &Bvh, sky_bvh: Option<&Bvh>, origin: [f32; 3], dir_unit: [f32; 3]) -> bool {
     if let Some(sky) = sky_bvh {
         let Some(t_sky) = sky.closest_hit(origin, dir_unit, SUN_RAY_TMIN, SUN_RAY_DIST) else {
             return false;
@@ -538,7 +533,16 @@ pub(crate) fn eval_point_static_rgb(
     config: BakeConfig,
 ) -> [f32; 3] {
     let binding = compute_vertex_binding(graph, bvh, pos, normal, config.ray_bias);
-    eval_point_with_binding(&binding, indirect_rgb, bvh, sky_bvh, lights, pos, normal, config)
+    eval_point_with_binding(
+        &binding,
+        indirect_rgb,
+        bvh,
+        sky_bvh,
+        lights,
+        pos,
+        normal,
+        config,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,9 +783,7 @@ mod tests {
             })
             .collect();
 
-        let par = bake_vertices_parallel(
-            &graph, &indirect, &bvh, None, lamp_slice, &vertices, cfg,
-        );
+        let par = bake_vertices_parallel(&graph, &indirect, &bvh, None, lamp_slice, &vertices, cfg);
 
         let ind_r: Vec<f32> = indirect.iter().map(|c| c[0]).collect();
         let ind_g: Vec<f32> = indirect.iter().map(|c| c[1]).collect();
@@ -793,7 +795,7 @@ mod tests {
             assert_eq!(*par_res, seq_res);
         }
     }
-    
+
     #[test]
     fn sun_casts_directional_shadow_and_sky_fills_open_courtyard() {
         // Wall at x = 0 blocks sun coming from (+X, +Y) for points at x < 0,
@@ -824,15 +826,8 @@ mod tests {
             pos: [-1.0, 0.0, 0.0],
             normal: [0.0, 1.0, 0.0],
         };
-        let baked = bake_vertices_parallel(
-            &graph,
-            &indirect,
-            &bvh,
-            None,
-            &[],
-            &[v_lit, v_shd],
-            cfg,
-        );
+        let baked =
+            bake_vertices_parallel(&graph, &indirect, &bvh, None, &[], &[v_lit, v_shd], cfg);
 
         assert!(baked[0].static_rgb[0] > baked[1].static_rgb[0]);
         // Shadowed courtyard floor still gets cool sky hemisphere light (> 0).
@@ -877,5 +872,4 @@ mod tests {
         assert!(baked[0].static_rgb[0] > 0.4);
         assert_eq!(baked[1].static_rgb, [0.0, 0.0, 0.0]);
     }
-
 }

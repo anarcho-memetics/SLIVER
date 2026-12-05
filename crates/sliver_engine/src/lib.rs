@@ -3,6 +3,7 @@
 pub mod collision;
 pub mod controller;
 pub mod engine;
+pub mod entity;
 pub mod lighting;
 pub mod motion;
 pub mod perf;

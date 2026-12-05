@@ -1,4 +1,4 @@
-use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
 use crate::scene::{Texture, Tri};
 use sliver_baker::lightmap::LightmapAtlas;
 use sliver_baker::pvs::PvsData;
@@ -60,6 +60,7 @@ pub struct StereoScene<'a> {
     pub world_tris: &'a [Tri],
     pub world_bvh: Option<&'a Bvh>,
     pub extra_tris: &'a [Tri],
+    pub shadow_decals: &'a [ShadowDecal],
     pub textures: &'a [Texture],
     pub lightmap: Option<&'a LightmapAtlas>,
     pub pvs: Option<&'a PvsData>,
@@ -159,8 +160,12 @@ impl StereoRenderer {
                 &eye_cam,
                 scene.cfg,
             );
+            if !scene.shadow_decals.is_empty() {
+                eye_fb.draw_shadow_decals(scene.shadow_decals, &eye_cam, scene.cfg);
+            }
             if !scene.extra_tris.is_empty() {
-                total_drawn += eye_fb.draw_triangles(scene.extra_tris, &[], &eye_cam, scene.cfg);
+                total_drawn +=
+                    eye_fb.draw_triangles(scene.extra_tris, scene.textures, &eye_cam, scene.cfg);
             }
 
             let dst_x0 = eye_idx * eye_w;
@@ -354,6 +359,7 @@ mod tests {
                 world_tris: &tris,
                 world_bvh: None,
                 extra_tris: &[],
+                shadow_decals: &[],
                 textures: &[],
                 lightmap: None,
                 flashlight: None,
@@ -397,6 +403,7 @@ mod tests {
                 world_tris: &tris,
                 world_bvh: None,
                 extra_tris: &[],
+                shadow_decals: &[],
                 textures: &[],
                 lightmap: None,
                 flashlight: None,

@@ -1,11 +1,10 @@
 use crate::controller::{WalkConfig, Walker};
+use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWorld, Transform};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig};
+use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
 use crate::raycast;
-use crate::scene::{
-    Texture, Tri, build_demo_room, build_playground, build_spinner, load_obj, tag_slivers,
-};
+use crate::scene::{Texture, Tri, build_demo_room, build_playground, load_obj, tag_slivers};
 use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
@@ -33,6 +32,7 @@ pub struct World {
     pub walk_cfg: WalkConfig,
     pub light_hints: Vec<wad::WadLightHint>,
     pub light_seeds: Vec<Vec3>,
+    pub doors: Vec<wad::WadDoor>,
 }
 
 impl World {
@@ -44,6 +44,7 @@ impl World {
             textures: Vec::new(),
             light_hints: Vec::new(),
             light_seeds: Vec::new(),
+            doors: Vec::new(),
             sky_tex_id: None,
             is_external_map: false,
             body_start: Vec3::new(0.0, walk_cfg.radius, 4.2),
@@ -84,6 +85,7 @@ impl World {
             walk_cfg,
             light_hints: map.lights,
             light_seeds: map.seed_points,
+            doors: map.doors,
         }
     }
 
@@ -99,6 +101,7 @@ impl World {
             textures: Vec::new(),
             light_hints: Vec::new(),
             light_seeds: Vec::new(),
+            doors: Vec::new(),
             sky_tex_id: None,
             is_external_map: true,
             body_start: Vec3::new(0.0, 1.5, 8.0),
@@ -148,6 +151,13 @@ pub struct Engine {
     world_bvh: Bvh,
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
+    pub entities: EntityWorld,
+    dynamic_tris: Vec<Tri>,
+    dynamic_spans: Vec<EntityDrawSpan>,
+    shadow_decals: Vec<ShadowDecal>,
+    solid_entity_tris: Vec<Tri>,
+    solid_entity_spans: Vec<(usize, usize, usize)>,
+    riding_entity: Option<usize>,
     lighting: Option<SceneLighting>,
     pvs: Option<PvsData>,
     pvs_enabled: bool,
@@ -171,6 +181,7 @@ pub struct Engine {
     in_playground: bool,
     slow_mo: bool,
     elapsed: f32,
+    sim_elapsed: f32,
     pending_sample: Option<PendingSample>,
 }
 
@@ -228,12 +239,26 @@ impl Engine {
             sky_tex_id: scene.sky_tex_id,
         };
 
+        let mut entities = EntityWorld::new();
+        if !scene.doors.is_empty() {
+            populate_wad_doors(&mut entities, &scene.doors);
+        } else {
+            populate_default_entities(&mut entities, scene.is_external_map, false);
+        }
+
         Self {
             collision_tris,
             collision_bvh,
             world_tris,
             world_bvh,
             world_textures: scene.textures,
+            entities,
+            dynamic_tris: Vec::with_capacity(256),
+            dynamic_spans: Vec::with_capacity(32),
+            shadow_decals: Vec::with_capacity(16),
+            solid_entity_tris: Vec::with_capacity(128),
+            solid_entity_spans: Vec::with_capacity(16),
+            riding_entity: None,
             lighting,
             pvs,
             pvs_enabled,
@@ -257,6 +282,7 @@ impl Engine {
             in_playground: false,
             slow_mo: false,
             elapsed: 0.0,
+            sim_elapsed: 0.0,
             pending_sample: None,
         }
     }
@@ -337,6 +363,9 @@ impl Engine {
         self.lighting = Some(lighting);
         self.pvs = None;
         self.pvs_enabled = false;
+        populate_default_entities(&mut self.entities, false, self.in_playground);
+        self.riding_entity = None;
+        self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
@@ -404,13 +433,9 @@ impl Engine {
         let dist = to_cam.len();
         if dist > 1e-4 {
             let dir = to_cam * (1.0 / dist);
-            if let Some((_, hit)) = raycast::raycast_bvh(
-                &self.collision_bvh,
-                &self.collision_tris,
-                body,
-                dir,
-                dist,
-            ) {
+            if let Some((_, hit)) =
+                raycast::raycast_bvh(&self.collision_bvh, &self.collision_tris, body, dir, dist)
+            {
                 pos = body + dir * (hit.t - MARGIN).max(0.0);
             }
         }
@@ -518,6 +543,11 @@ impl Engine {
         self.perf.hud_enabled
     }
 
+    /// Triggers the closest interactive `Door` entity within reach of the camera.
+    pub fn trigger_nearby_door(&mut self) -> bool {
+        self.entities.trigger_nearest_door(self.cam.pos, 4.0)
+    }
+
     /// Advances physics and renders one frame (mono or SBS) into `self.framebuffer()`.
     pub fn step(&mut self, raw_dt: f32, input: InputState) -> FrameReport {
         let frame_ms = raw_dt * 1000.0;
@@ -549,19 +579,92 @@ impl Engine {
 
         // 1) Fixed-timestep physics.
         let t_phys = Instant::now();
-        self.step_acc += if self.slow_mo { dt * 0.2 } else { dt };
+        let sim_dt = if self.slow_mo { dt * 0.2 } else { dt };
+        self.step_acc += sim_dt;
         while self.step_acc >= STEP {
             self.step_acc -= STEP;
             self.prev_body_pos = self.walker.pos;
             self.prev_bob = self.bob;
+            self.sim_elapsed += STEP;
 
-            self.walker.tick_bvh(
+            let ride_prev = self
+                .riding_entity
+                .and_then(|eid| self.entities.entities.get(eid))
+                .map(|e| e.transform.pos);
+
+            // Reopen any closing door if the player is standing inside its doorway footprint.
+            let pad = self.walk_cfg.radius + 0.12;
+            for e in &mut self.entities.entities {
+                if let EntityMotion::Door {
+                    closed_pos,
+                    open_pos,
+                    open_t,
+                    target_open,
+                    open_hold,
+                    ..
+                } = &mut e.motion
+                    && !*target_open
+                    && *open_t > 0.02
+                    && let Some(mesh) = self.entities.meshes.get(e.mesh_id)
+                {
+                    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for t in &mesh.tris {
+                        for p in [t.p0, t.p1, t.p2] {
+                            min_x = min_x.min(p.x);
+                            max_x = max_x.max(p.x);
+                            min_z = min_z.min(p.z);
+                            max_z = max_z.max(p.z);
+                        }
+                    }
+                    let lx = self.walker.pos.x - closed_pos.x;
+                    let lz = self.walker.pos.z - closed_pos.z;
+                    let in_xz = lx >= min_x - pad
+                        && lx <= max_x + pad
+                        && lz >= min_z - pad
+                        && lz <= max_z + pad;
+                    let in_y = self.walker.pos.y < open_pos.y + self.walk_cfg.radius;
+                    if in_xz && in_y {
+                        *target_open = true;
+                        *open_hold = 0.0;
+                    }
+                }
+            }
+
+            self.entities.update(STEP, self.sim_elapsed);
+            if let (Some(eid), Some(old_pos)) = (self.riding_entity, ride_prev)
+                && let Some(e) = self.entities.entities.get(eid)
+            {
+                let carry = e.transform.pos - old_pos;
+                self.walker.pos = self.walker.pos + carry;
+                self.prev_body_pos = self.prev_body_pos + carry;
+            }
+
+            self.entities.emit_solid_tris_near(
+                self.walker.pos,
+                self.walk_cfg.radius + 2.5,
+                &mut self.solid_entity_tris,
+                &mut self.solid_entity_spans,
+            );
+
+            self.walker.tick_bvh_with_extra(
                 &self.collision_tris,
                 &self.collision_bvh,
+                &self.solid_entity_tris,
                 STEP,
                 wish_dir,
                 self.jump_queued,
             );
+            self.riding_entity = self.walker.contacts.iter().find_map(|c| {
+                (c.normal.y > self.walk_cfg.walkable_normal_y && c.tri >= self.collision_tris.len())
+                    .then(|| c.tri - self.collision_tris.len())
+                    .and_then(|di| {
+                        self.solid_entity_spans
+                            .iter()
+                            .find(|&&(s, e, _)| di >= s && di < e)
+                            .map(|&(_, _, eid)| eid)
+                    })
+            });
             self.jump_queued = false;
 
             let speed = Vec3::new(self.walker.vel.x, 0.0, self.walker.vel.z).len();
@@ -602,31 +705,48 @@ impl Engine {
 
         // 1.5) Dynamic lighting pass (runs ONCE per frame before BandPool / SBS eyes).
         let t_light = Instant::now();
+        let (_, _, cam_fwd) = render_cam.basis();
         if self.cfg.vertex_lighting
             && let Some(l) = self.lighting.as_mut()
         {
-            let (_, _, cam_fwd) = render_cam.basis();
             l.update_frame(
                 &mut self.world_tris,
                 &self.world_bvh,
                 render_cam.pos,
                 cam_fwd,
             );
+            l.collect_entity_shadow_decals(
+                &self.entities,
+                &self.collision_tris,
+                &self.collision_bvh,
+                render_cam.pos,
+                &mut self.shadow_decals,
+            );
+        } else {
+            self.shadow_decals.clear();
+        }
+        self.entities.emit_visible_tris(
+            &render_cam,
+            self.fb.width,
+            self.fb.height,
+            &mut self.dynamic_tris,
+            &mut self.dynamic_spans,
+        );
+        if self.cfg.vertex_lighting
+            && let Some(l) = self.lighting.as_mut()
+        {
+            for span in &self.dynamic_spans {
+                l.shade_dynamic_tris(
+                    &mut self.dynamic_tris[span.start..span.end],
+                    span.center,
+                    render_cam.pos,
+                    cam_fwd,
+                );
+            }
         }
         let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
 
-        let mut spinner_buf;
-        let extra_tris: &[Tri] = if !self.is_external_map {
-            spinner_buf = build_spinner(self.elapsed * 1.1, Vec3::new(0.0, 2.5, -4.0));
-            if self.cfg.vertex_lighting
-                && let Some(l) = self.lighting.as_ref()
-            {
-                l.shade_dynamic_tris(&mut spinner_buf, Vec3::new(0.0, 2.5, -4.0));
-            }
-            &spinner_buf
-        } else {
-            &[]
-        };
+        let extra_tris: &[Tri] = &self.dynamic_tris;
 
         // 2) Clear + rasterize (mono or SBS).
         let lightmap = self.lighting.as_ref().and_then(|l| l.lightmap.as_ref());
@@ -638,7 +758,7 @@ impl Engine {
             .flatten()
             .filter(|l| l.lightmap.is_some() && l.flashlight_on)
             .map(|l| {
-               let p = &l.flashlight_profile;
+                let p = &l.flashlight_profile;
                 FlashlightSpec {
                     range: p.range,
                     falloff_k: p.falloff_k,
@@ -661,6 +781,7 @@ impl Engine {
                     world_tris: &self.world_tris,
                     world_bvh: Some(&self.world_bvh),
                     extra_tris,
+                    shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     lightmap,
                     pvs: active_pvs,
@@ -687,10 +808,17 @@ impl Engine {
                 &render_cam,
                 &self.cfg,
             );
+            if !self.shadow_decals.is_empty() {
+                self.fb
+                    .draw_shadow_decals(&self.shadow_decals, &render_cam, &self.cfg);
+            }
             if !extra_tris.is_empty() {
-                drawn += self
-                    .fb
-                    .draw_triangles(extra_tris, &[], &render_cam, &self.cfg);
+                drawn += self.fb.draw_triangles(
+                    extra_tris,
+                    &self.world_textures,
+                    &render_cam,
+                    &self.cfg,
+                );
             }
             (clear_ms, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)
         };
@@ -775,5 +903,127 @@ impl Engine {
                 view
             )
         }
+    }
+}
+
+fn populate_wad_doors(entities: &mut EntityWorld, doors: &[wad::WadDoor]) {
+    entities.clear();
+    for door in doors {
+        let mesh_id = entities.add_mesh(DynamicMesh::from_tris(door.tris.clone()));
+        let mut ent = Entity::new(
+            mesh_id,
+            Transform::from_pos(door.closed_pos),
+            EntityMotion::Door {
+                closed_pos: door.closed_pos,
+                open_pos: door.open_pos,
+                speed: door.speed,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: door.auto_close_delay,
+                open_hold: 0.0,
+            },
+            true,
+        );
+        // Doors sit flush inside wall jambs; skipping decal raycasts avoids wasted CPU on large WADs.
+        ent.casts_shadow = false;
+        entities.spawn(ent);
+    }
+}
+
+fn populate_default_entities(
+    entities: &mut EntityWorld,
+    is_external_map: bool,
+    in_playground: bool,
+) {
+    entities.clear();
+    if is_external_map {
+        return;
+    }
+
+    let spinner_mesh = entities.add_mesh(DynamicMesh::octahedron(
+        0.65,
+        1.15,
+        [86, 172, 224],
+        [62, 134, 189],
+    ));
+    let crate_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(0.40, 0.40, 0.40),
+        [184, 170, 146],
+    ));
+    let demo_door_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(0.94, 1.20, 0.14),
+        [136, 150, 168],
+    ));
+    let gate_mesh = entities.add_mesh(DynamicMesh::box_mesh(
+        Vec3::new(2.40, 1.50, 0.18),
+        [136, 150, 168],
+    ));
+
+    if !in_playground {
+        entities.spawn(Entity::new(
+            spinner_mesh,
+            Transform::from_pos(Vec3::new(0.0, 2.5, -4.0)),
+            EntityMotion::Spin {
+                yaw_speed: 1.1,
+                bob_amp: 0.08,
+                bob_freq: 2.0,
+                base_y: 2.5,
+            },
+            false,
+        ));
+        entities.spawn(Entity::new(
+            crate_mesh,
+            Transform::from_pos(Vec3::new(-3.8, 0.40, 0.5)),
+            EntityMotion::PingPong {
+                start: Vec3::new(-3.8, 0.40, 0.5),
+                end: Vec3::new(3.2, 0.40, 0.5),
+                speed: 0.75,
+                phase: 0.0,
+            },
+            true,
+        ));
+        // Vertical sliding door spanning the west-wall to SW-pillar archway.
+        let door_closed = Vec3::new(-5.0, 1.20, -1.5);
+        entities.spawn(Entity::new(
+            demo_door_mesh,
+            Transform::from_pos(door_closed),
+            EntityMotion::Door {
+                closed_pos: door_closed,
+                open_pos: Vec3::new(-5.0, 3.55, -1.5),
+                speed: 1.35,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: 4.0,
+                open_hold: 0.0,
+            },
+            true,
+        ));
+    } else {
+        entities.spawn(Entity::new(
+            spinner_mesh,
+            Transform::from_pos(Vec3::new(0.0, 2.5, 0.0)),
+            EntityMotion::Spin {
+                yaw_speed: 1.1,
+                bob_amp: 0.15,
+                bob_freq: 2.0,
+                base_y: 2.5,
+            },
+            false,
+        ));
+        let gate_closed = Vec3::new(0.0, 1.50, 10.0);
+        entities.spawn(Entity::new(
+            gate_mesh,
+            Transform::from_pos(gate_closed),
+            EntityMotion::Door {
+                closed_pos: gate_closed,
+                open_pos: Vec3::new(0.0, 4.40, 10.0),
+                speed: 1.2,
+                open_t: 0.0,
+                target_open: false,
+                auto_close_delay: 4.5,
+                open_hold: 0.0,
+            },
+            true,
+        ));
     }
 }

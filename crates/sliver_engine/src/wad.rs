@@ -19,6 +19,10 @@ const SUBSECTOR_BIT: u16 = 0x8000;
 const ML_DONTPEGTOP: u16 = 0x0008;
 const ML_DONTPEGBOTTOM: u16 = 0x0010;
 const SKY_FALLBACK_COLOR: [u8; 3] = [104, 140, 184];
+/// Small inward recess (Doom units, ~1.4 cm) so rising door faces never Z-fight static upper trims.
+const DOOR_INSET_DOOM: f32 = 0.5;
+/// Target cell size (Doom units) for subdividing dynamic door faces for smooth Gouraud flashlight shading.
+const DOOR_SUBDIV_DOOM: f32 = 24.0;
 
 /// Static light source extracted from untouched WAD geometry/things (read-only).
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +35,17 @@ pub struct WadLightHint {
     pub is_spot: bool,
     /// Priority lights (e.g. floor lamps, torches) are preserved over generic sector fills.
     pub priority: bool,
+}
+
+/// Interactive sliding door extracted from a zero-height Doom door sector.
+#[derive(Clone, Debug)]
+pub struct WadDoor {
+    /// Local-space door triangles centered around `closed_pos`.
+    pub tris: Vec<Tri>,
+    pub closed_pos: Vec3,
+    pub open_pos: Vec3,
+    pub speed: f32,
+    pub auto_close_delay: f32,
 }
 
 #[derive(Debug)]
@@ -48,6 +63,8 @@ pub struct WadMap {
     pub lights: Vec<WadLightHint>,
     /// Walkable subsector centroids used to seed the `LightGraph`.
     pub seed_points: Vec<Vec3>,
+    /// Interactive vertical doors extracted from manual door sectors.
+    pub doors: Vec<WadDoor>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +130,13 @@ struct Sector {
     floor_tex: [u8; 8],
     ceil_tex: [u8; 8],
     light: i16,
+}
+
+#[derive(Clone, Copy)]
+struct DoorSectorInfo {
+    floor_h: i16,
+    open_h: i16,
+    stay_open: bool,
 }
 
 #[derive(Clone)]
@@ -436,6 +460,10 @@ fn is_manual_door_special(special: u16) -> bool {
     matches!(special, 1 | 26 | 27 | 28 | 31 | 32 | 33 | 34 | 117 | 118)
 }
 
+fn is_stay_open_door_special(special: u16) -> bool {
+    matches!(special, 31 | 32 | 33 | 34 | 118)
+}
+
 #[inline]
 fn doom_to_sliver(dx: f32, dy: f32, dz: f32) -> Vec3 {
     Vec3::new(dx * DOOM_SCALE, dz * DOOM_Y_SCALE, -dy * DOOM_SCALE)
@@ -646,10 +674,11 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         return Err(format!("Map '{resolved_name}' has no vertices or sectors."));
     }
 
-    // Open zero-height manual doors for static walkthrough exploration.
-    open_manual_doors(&linedefs, &sidedefs, &mut sectors);
+    // Open zero-height manual doors in static geometry (so lightmaps & PVS stay clear) and track them for entities.
+    let door_sectors = open_manual_doors(&linedefs, &sidedefs, &mut sectors);
 
     let mut tris = Vec::with_capacity(linedefs.len() * 4 + ssectors.len() * 6);
+    let mut door_tris: HashMap<usize, Vec<Tri>> = HashMap::with_capacity(door_sectors.len());
 
     // 1) Walls from linedefs.
     for ld in &linedefs {
@@ -703,6 +732,8 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
             let Some(&b_sec) = sectors.get(b_sd.sector as usize) else {
                 continue;
             };
+            let f_idx = f_sd.sector as usize;
+            let b_idx = b_sd.sector as usize;
             let both_sky = is_sky(&f_sec.ceil_tex) && is_sky(&b_sec.ceil_tex);
             let f_light = f_sec.light.clamp(0, 255) as u8;
             let b_light = b_sec.light.clamp(0, 255) as u8;
@@ -858,6 +889,42 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
                     b_light,
                 );
             }
+
+            // Emit recessed dynamic door faces for manual door sectors.
+            if f_idx != b_idx {
+                if let Some(&dinfo) = door_sectors.get(&b_idx)
+                    && !door_sectors.contains_key(&f_idx)
+                {
+                    push_door_face(
+                        door_tris.entry(b_idx).or_default(),
+                        &mut tex_loader,
+                        p1,
+                        p2,
+                        wall_len,
+                        dinfo.floor_h as f32,
+                        dinfo.open_h as f32,
+                        dont_peg_top,
+                        f_sd,
+                        f_sec.light,
+                    );
+                }
+                if let Some(&dinfo) = door_sectors.get(&f_idx)
+                    && !door_sectors.contains_key(&b_idx)
+                {
+                    push_door_face(
+                        door_tris.entry(f_idx).or_default(),
+                        &mut tex_loader,
+                        p2,
+                        p1,
+                        wall_len,
+                        dinfo.floor_h as f32,
+                        dinfo.open_h as f32,
+                        dont_peg_top,
+                        b_sd,
+                        b_sec.light,
+                    );
+                }
+            }
         }
     }
 
@@ -909,8 +976,10 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         ssectors: &ssectors,
         nodes: &nodes,
         sectors: &sectors,
+        door_sectors: &door_sectors,
         tex_loader: &mut tex_loader,
         tris: &mut tris,
+        door_tris: &mut door_tris,
         lights: &mut lights,
         seed_points: &mut seed_points,
     };
@@ -946,6 +1015,45 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
     let spawn_pos = doom_to_sliver(spawn_x, spawn_y, floor_z);
     seed_points.insert(0, spawn_pos + Vec3::new(0.0, 1.1, 0.0));
 
+    // Assemble centered dynamic door definitions in deterministic sector order.
+    let mut door_sec_ids: Vec<usize> = door_sectors.keys().copied().collect();
+    door_sec_ids.sort_unstable();
+    let mut doors = Vec::with_capacity(door_sec_ids.len());
+    for sec_idx in door_sec_ids {
+        let Some(mut dtris) = door_tris.remove(&sec_idx) else {
+            continue;
+        };
+        if dtris.is_empty() {
+            continue;
+        }
+        let dinfo = door_sectors[&sec_idx];
+        let travel_y = (dinfo.open_h - dinfo.floor_h) as f32 * DOOM_Y_SCALE;
+        if travel_y <= 0.1 {
+            continue;
+        }
+        let mut bmin = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut bmax = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for t in &dtris {
+            for p in [t.p0, t.p1, t.p2] {
+                bmin = bmin.min_comp(p);
+                bmax = bmax.max_comp(p);
+            }
+        }
+        let closed_pos = (bmin + bmax) * 0.5;
+        for t in &mut dtris {
+            t.p0 = t.p0 - closed_pos;
+            t.p1 = t.p1 - closed_pos;
+            t.p2 = t.p2 - closed_pos;
+        }
+        doors.push(WadDoor {
+            tris: dtris,
+            closed_pos,
+            open_pos: closed_pos + Vec3::new(0.0, travel_y, 0.0),
+            speed: (2.2 / travel_y.max(0.5)).clamp(0.45, 1.8),
+            auto_close_delay: if dinfo.stay_open { 1_000_000.0 } else { 4.0 },
+        });
+    }
+
     Ok(WadMap {
         name: resolved_name,
         tris,
@@ -955,11 +1063,16 @@ pub fn load_wad_map_bytes(bytes: &[u8], map_name: Option<&str>) -> Result<WadMap
         spawn_yaw: (90.0 - spawn_angle).to_radians(),
         lights,
         seed_points,
+        doors,
     })
 }
 
-fn open_manual_doors(linedefs: &[Linedef], sidedefs: &[Sidedef], sectors: &mut [Sector]) {
-    let mut door_target: HashMap<usize, i16> = HashMap::new();
+fn open_manual_doors(
+    linedefs: &[Linedef],
+    sidedefs: &[Sidedef],
+    sectors: &mut [Sector],
+) -> HashMap<usize, DoorSectorInfo> {
+    let mut door_target: HashMap<usize, (i16, bool)> = HashMap::new();
     for ld in linedefs {
         if ld.front == NO_SIDEDEF || ld.back == NO_SIDEDEF {
             continue;
@@ -975,16 +1088,23 @@ fn open_manual_doors(linedefs: &[Linedef], sidedefs: &[Sidedef], sectors: &mut [
             continue;
         }
         if is_manual_door_special(ld.special) {
+            let stay = is_stay_open_door_special(ld.special);
             if sectors[b_idx].ceil_h <= sectors[b_idx].floor_h {
-                door_target.entry(b_idx).or_insert(i16::MAX);
+                door_target
+                    .entry(b_idx)
+                    .and_modify(|e| e.1 &= stay)
+                    .or_insert((i16::MAX, stay));
             }
             if sectors[f_idx].ceil_h <= sectors[f_idx].floor_h {
-                door_target.entry(f_idx).or_insert(i16::MAX);
+                door_target
+                    .entry(f_idx)
+                    .and_modify(|e| e.1 &= stay)
+                    .or_insert((i16::MAX, stay));
             }
         }
     }
     if door_target.is_empty() {
-        return;
+        return HashMap::new();
     }
     // Doom's EV_VerticalDoor opens a door to (lowest neighboring ceiling - 4).
     for ld in linedefs {
@@ -1002,16 +1122,84 @@ fn open_manual_doors(linedefs: &[Linedef], sidedefs: &[Sidedef], sectors: &mut [
             continue;
         }
         if let Some(best) = door_target.get_mut(&f_idx) {
-            *best = (*best).min(sectors[b_idx].ceil_h);
+            best.0 = best.0.min(sectors[b_idx].ceil_h);
         }
         if let Some(best) = door_target.get_mut(&b_idx) {
-            *best = (*best).min(sectors[f_idx].ceil_h);
+            best.0 = best.0.min(sectors[f_idx].ceil_h);
         }
     }
-    for (sec_idx, min_adj_ceil) in door_target {
+    let mut opened = HashMap::with_capacity(door_target.len());
+    for (sec_idx, (min_adj_ceil, stay_open)) in door_target {
         let open_h = min_adj_ceil.saturating_sub(4);
-        if open_h > sectors[sec_idx].floor_h {
+        let floor_h = sectors[sec_idx].floor_h;
+        if open_h > floor_h {
             sectors[sec_idx].ceil_h = open_h;
+            opened.insert(
+                sec_idx,
+                DoorSectorInfo {
+                    floor_h,
+                    open_h,
+                    stay_open,
+                },
+            );
+        }
+    }
+    opened
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_door_face(
+    out: &mut Vec<Tri>,
+    tex_loader: &mut TexLoader<'_>,
+    qa: (f32, f32),
+    qb: (f32, f32),
+    wall_len: f32,
+    y_bot: f32,
+    y_top: f32,
+    dont_peg_top: bool,
+    sd: &Sidedef,
+    adj_light: i16,
+) {
+    if y_top <= y_bot || wall_len <= 1e-4 {
+        return;
+    }
+    let inv_len = 1.0 / wall_len;
+    let in_x = -(qb.1 - qa.1) * inv_len * DOOR_INSET_DOOM;
+    let in_y = (qb.0 - qa.0) * inv_len * DOOR_INSET_DOOM;
+    let dp1 = (qa.0 + in_x, qa.1 + in_y);
+    let dp2 = (qb.0 + in_x, qb.1 + in_y);
+    let (tex_id, tex_h) = tex_loader.get_wall(&sd.upper_tex);
+    let (v_top, v_bot) = if dont_peg_top {
+        let vt = sd.y_off as f32;
+        (vt, vt + (y_top - y_bot))
+    } else {
+        let vb = tex_h + sd.y_off as f32;
+        (vb - (y_top - y_bot), vb)
+    };
+    let col = shade_surface(SurfaceKind::Trim, &sd.upper_tex, adj_light);
+    let light_u8 = adj_light.clamp(0, 255) as u8;
+    let u0_all = sd.x_off as f32;
+    let u1_all = u0_all + wall_len;
+    let cols = (wall_len / DOOR_SUBDIV_DOOM).ceil().clamp(1.0, 6.0) as usize;
+    let rows = ((y_top - y_bot) / DOOR_SUBDIV_DOOM).ceil().clamp(1.0, 6.0) as usize;
+
+    for r in 0..rows {
+        let ty0 = r as f32 / rows as f32;
+        let ty1 = (r + 1) as f32 / rows as f32;
+        let cy_bot = y_bot + (y_top - y_bot) * ty0;
+        let cy_top = y_bot + (y_top - y_bot) * ty1;
+        let cv_bot = v_bot + (v_top - v_bot) * ty0;
+        let cv_top = v_bot + (v_top - v_bot) * ty1;
+        for c in 0..cols {
+            let tx0 = c as f32 / cols as f32;
+            let tx1 = (c + 1) as f32 / cols as f32;
+            let cp1 = (dp1.0 + (dp2.0 - dp1.0) * tx0, dp1.1 + (dp2.1 - dp1.1) * tx0);
+            let cp2 = (dp1.0 + (dp2.0 - dp1.0) * tx1, dp1.1 + (dp2.1 - dp1.1) * tx1);
+            let cu0 = u0_all + (u1_all - u0_all) * tx0;
+            let cu1 = u0_all + (u1_all - u0_all) * tx1;
+            push_wall(
+                out, cp1, cp2, cy_bot, cy_top, cu0, cu1, cv_top, cv_bot, col, tex_id, light_u8,
+            );
         }
     }
 }
@@ -1024,8 +1212,10 @@ struct BspBuildCtx<'a, 'b> {
     ssectors: &'a [Subsector],
     nodes: &'a [Node],
     sectors: &'a [Sector],
+    door_sectors: &'a HashMap<usize, DoorSectorInfo>,
     tex_loader: &'a mut TexLoader<'b>,
     tris: &'a mut Vec<Tri>,
+    door_tris: &'a mut HashMap<usize, Vec<Tri>>,
     lights: &'a mut Vec<WadLightHint>,
     seed_points: &'a mut Vec<Vec3>,
 }
@@ -1266,6 +1456,30 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
                 ceil_tex_id,
                 ceil_light,
             );
+        }
+
+        if let Some(&dinfo) = ctx.door_sectors.get(&sec_idx) {
+            let cap_y = dinfo.floor_h as f32 + 0.25;
+            let (cap_tex_id, cap_col, cap_light) = if is_sky(&sec.ceil_tex) {
+                (
+                    NO_TEX,
+                    shade_surface(SurfaceKind::Ceiling, &sec.ceil_tex, sec.light),
+                    sec_light,
+                )
+            } else {
+                (ceil_tex_id, ceil_col, ceil_light)
+            };
+            let p0_d = doom_to_sliver(poly[0].0 as f32, poly[0].1 as f32, cap_y);
+            let d_out = ctx.door_tris.entry(sec_idx).or_default();
+            for i in 1..poly.len() - 1 {
+                let p1 = doom_to_sliver(poly[i + 1].0 as f32, poly[i + 1].1 as f32, cap_y);
+                let p2 = doom_to_sliver(poly[i].0 as f32, poly[i].1 as f32, cap_y);
+                let uv1 = [poly[i + 1].0 as f32, -(poly[i + 1].1 as f32)];
+                let uv2 = [poly[i].0 as f32, -(poly[i].1 as f32)];
+                push_if_non_degenerate(
+                    d_out, p0_d, p1, p2, uv0, uv1, uv2, cap_col, cap_tex_id, cap_light,
+                );
+            }
         }
     }
 }
@@ -1815,5 +2029,134 @@ mod tests {
             (floor_area - expected).abs() < 1e-3,
             "floor area {floor_area} != expected {expected}"
         );
+    }
+
+    #[test]
+    fn extracts_manual_door_sector_as_dynamic_entity() {
+        let mut things = Vec::new();
+        for v in [-64i16, 0, 0, 1, 7] {
+            things.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut verts = Vec::new();
+        for (x, y) in [
+            (-128i16, -64i16),
+            (-128, 64),
+            (-16, -64),
+            (-16, 64),
+            (16, -64),
+            (16, 64),
+            (128, -64),
+            (128, 64),
+        ] {
+            verts.extend_from_slice(&x.to_le_bytes());
+            verts.extend_from_slice(&y.to_le_bytes());
+        }
+
+        // Two rooms (sectors 0 and 2, ceil 128) joined by closed door sector 1 (ceil 0).
+        let mut linedefs = Vec::new();
+        for &(v1, v2, flags, special, front, back) in &[
+            (0u16, 1u16, 1u16, 0u16, 0u16, NO_SIDEDEF),
+            (1, 3, 1, 0, 0, NO_SIDEDEF),
+            (2, 0, 1, 0, 0, NO_SIDEDEF),
+            (3, 2, 4, 1, 0, 1), // west door face (DR)
+            (3, 5, 1, 0, 1, NO_SIDEDEF),
+            (4, 2, 1, 0, 1, NO_SIDEDEF),
+            (4, 5, 4, 1, 2, 1), // east door face (DR)
+            (5, 7, 1, 0, 2, NO_SIDEDEF),
+            (7, 6, 1, 0, 2, NO_SIDEDEF),
+            (6, 4, 1, 0, 2, NO_SIDEDEF),
+        ] {
+            for v in [v1, v2, flags, special, 0u16, front, back] {
+                linedefs.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let mut sidedefs = Vec::new();
+        for &(upper, mid, sec) in &[
+            ("BIGDOOR2", "STARTAN3", 0u16),
+            ("-", "DOORTRAK", 1u16),
+            ("BIGDOOR2", "STARTAN3", 2u16),
+        ] {
+            sidedefs.extend_from_slice(&0i16.to_le_bytes());
+            sidedefs.extend_from_slice(&0i16.to_le_bytes());
+            push_name(&mut sidedefs, upper);
+            push_name(&mut sidedefs, "-");
+            push_name(&mut sidedefs, mid);
+            sidedefs.extend_from_slice(&sec.to_le_bytes());
+        }
+
+        let mut segs = Vec::new();
+        for &(v1, v2, ld) in &[
+            (0u16, 1u16, 0u16),
+            (1, 3, 1),
+            (2, 0, 2),
+            (3, 5, 4),
+            (4, 2, 5),
+            (5, 7, 7),
+            (7, 6, 8),
+            (6, 4, 9),
+        ] {
+            for v in [v1, v2, 0, ld, 0, 0] {
+                segs.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let mut ssectors = Vec::new();
+        for &(count, first) in &[(3u16, 0u16), (2, 3), (3, 5)] {
+            ssectors.extend_from_slice(&count.to_le_bytes());
+            ssectors.extend_from_slice(&first.to_le_bytes());
+        }
+
+        let mut nodes = Vec::new();
+        // Node 0: x = 16 (+Y), right = east room (ss2), left = door (ss1).
+        for v in [16i16, -64, 0, 128] {
+            nodes.extend_from_slice(&v.to_le_bytes());
+        }
+        nodes.extend_from_slice(&[0u8; 16]);
+        nodes.extend_from_slice(&(SUBSECTOR_BIT | 2).to_le_bytes());
+        nodes.extend_from_slice(&(SUBSECTOR_BIT | 1).to_le_bytes());
+        // Node 1 (root): x = -16 (-Y), right = west room (ss0), left = Node 0.
+        for v in [-16i16, 64, 0, -128] {
+            nodes.extend_from_slice(&v.to_le_bytes());
+        }
+        nodes.extend_from_slice(&[0u8; 16]);
+        nodes.extend_from_slice(&(SUBSECTOR_BIT).to_le_bytes());
+        nodes.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut sectors = Vec::new();
+        for &(fl, cl) in &[(0i16, 128i16), (0, 0), (0, 128)] {
+            sectors.extend_from_slice(&fl.to_le_bytes());
+            sectors.extend_from_slice(&cl.to_le_bytes());
+            push_name(&mut sectors, "FLOOR4_8");
+            push_name(&mut sectors, "FLAT20");
+            sectors.extend_from_slice(&192i16.to_le_bytes());
+            sectors.extend_from_slice(&0i16.to_le_bytes());
+            sectors.extend_from_slice(&0i16.to_le_bytes());
+        }
+
+        let wad = build_wad(&[
+            ("E1M1", Vec::new()),
+            ("THINGS", things),
+            ("LINEDEFS", linedefs),
+            ("SIDEDEFS", sidedefs),
+            ("VERTEXES", verts),
+            ("SEGS", segs),
+            ("SSECTORS", ssectors),
+            ("NODES", nodes),
+            ("SECTORS", sectors),
+        ]);
+        let map = load_wad_map_bytes(&wad, None).expect("door WAD should parse");
+        assert_eq!(map.doors.len(), 1);
+        let door = &map.doors[0];
+        assert_eq!(
+            door.tris.len(),
+            6 * 6 * 2 * 2 + 2,
+            "subdivided 6x6 front/back faces + 2 bottom cap tris"
+        );
+        assert!(door.tris.iter().any(|t| t.normal().x < -0.99));
+        assert!(door.tris.iter().any(|t| t.normal().x > 0.99));
+        assert!(door.tris.iter().any(|t| t.normal().y < -0.99));
+        assert!((door.open_pos.y - door.closed_pos.y - 124.0 * DOOM_Y_SCALE).abs() < 1e-3);
     }
 }
