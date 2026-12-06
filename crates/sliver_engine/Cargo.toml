@@ -19,5 +19,7 @@ path = "src/bin/sliver_bake.rs"
 [dependencies]
 sliver_math = { path = "../sliver_math" }
 sliver_baker = { path = "../sliver_baker" }
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tga", "jpeg"] }
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }

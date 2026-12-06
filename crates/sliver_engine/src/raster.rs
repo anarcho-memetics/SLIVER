@@ -1,9 +1,9 @@
-use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Texture, Tri};
+use rayon::prelude::*;
 use sliver_baker::gouraud::{LightStepper16, RgbLightFp16, modulate_xrgb8888};
 use sliver_baker::lightmap::LightmapAtlas;
 use sliver_baker::pvs::PvsData;
 use sliver_math::{Bvh, Frustum, Vec3};
-use std::sync::Mutex;
 use std::thread;
 
 /// Perspective-correct texture span length in pixels (Quake-style 16 px subdivision).
@@ -45,6 +45,7 @@ impl Camera {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct RenderConfig {
     pub debug_slivers: bool,
     pub textures_enabled: bool,
@@ -146,6 +147,14 @@ struct ProjCtx {
     fl_inv_range: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlendMode {
+    Opaque,
+    Masked,
+    Translucent,
+    Additive,
+}
+
 #[derive(Clone, Copy)]
 struct TriStyle {
     tex_id: u16,
@@ -156,6 +165,8 @@ struct TriStyle {
     use_lightmap: bool,
     use_specular: bool,
     use_flashlight: bool,
+    blend: BlendMode,
+    opacity256: u32,
     nv: [f32; 3],
 }
 #[derive(Clone, Copy)]
@@ -227,6 +238,8 @@ struct ProjectedTri {
     use_lightmap: bool,
     use_specular: bool,
     use_flashlight: bool,
+    blend: BlendMode,
+    opacity256: u32,
 }
 
 /// Lazy 8x8 hierarchical-Z grid local to one horizontal band.
@@ -354,8 +367,10 @@ struct LightmapView<'a> {
 #[derive(Clone, Copy)]
 struct RasterCtx<'a> {
     projected: &'a [ProjectedTri],
+    trans_projected: &'a [ProjectedTri],
     textures: &'a [Texture],
     sky_lut: &'a SkyLut,
+    sky_backdrop: Option<&'a [u32]>,
     lightmap: Option<LightmapView<'a>>,
     fog: FogParams,
     spec: SpecParams,
@@ -368,29 +383,35 @@ struct StripJob<'a> {
     inv_z: &'a mut [f32],
     hiz: &'a mut BandHiZ,
     bin: &'a [u32],
+    trans_bin: &'a [u32],
 }
 
 #[derive(Clone, Copy)]
 struct StripPass<'a> {
     width: usize,
     pending_clear: Option<u32>,
+    pending_depth_clear: bool,
     was_clean_clear: bool,
     hiz_enabled: bool,
     ctx: RasterCtx<'a>,
 }
 
 fn process_strip(job: StripJob<'_>, pass: StripPass<'_>) {
+    let has_work = !job.bin.is_empty() || !job.trans_bin.is_empty();
     if let Some(packed) = pass.pending_clear {
         job.color.fill(packed);
         job.inv_z.fill(0.0);
         job.hiz.reset_clear();
+    } else if pass.pending_depth_clear {
+        job.inv_z.fill(0.0);
+        job.hiz.reset_clear();
     } else if pass.was_clean_clear {
         job.hiz.reset_clear();
-    } else if !job.bin.is_empty() {
+    } else if has_work {
         job.hiz.mark_all_dirty();
     }
 
-    if job.bin.is_empty() {
+    if !has_work {
         return;
     }
 
@@ -401,23 +422,19 @@ fn process_strip(job: StripJob<'_>, pass: StripPass<'_>) {
         width: pass.width,
         y0: job.y0,
     };
-    if pass.hiz_enabled {
-        rasterize_band::<true>(&mut band, job.bin, pass.ctx);
-    } else {
-        rasterize_band::<false>(&mut band, job.bin, pass.ctx);
+    if !job.bin.is_empty() {
+        if pass.hiz_enabled {
+            rasterize_band::<true>(&mut band, job.bin, pass.ctx);
+        } else {
+            rasterize_band::<false>(&mut band, job.bin, pass.ctx);
+        }
     }
-}
-
-fn drain_strip_queue<'a, I>(queue: &Mutex<I>, pass: StripPass<'_>)
-where
-    I: Iterator<Item = StripJob<'a>>,
-{
-    loop {
-        let next = queue.lock().unwrap().next();
-        let Some(job) = next else {
-            break;
-        };
-        process_strip(job, pass);
+    if !job.trans_bin.is_empty() {
+        if pass.hiz_enabled {
+            rasterize_translucent_band::<true>(&mut band, job.trans_bin, pass.ctx);
+        } else {
+            rasterize_translucent_band::<false>(&mut band, job.trans_bin, pass.ctx);
+        }
     }
 }
 
@@ -427,14 +444,21 @@ pub struct Framebuffer {
     pub color: Vec<u32>,
     pub inv_z: Vec<f32>,
     projected: Vec<ProjectedTri>,
+    trans_projected: Vec<ProjectedTri>,
     visible_indices: Vec<u32>,
     strip_hiz: Vec<BandHiZ>,
     strip_bins: Vec<Vec<u32>>,
+    strip_trans_bins: Vec<Vec<u32>>,
     sky_lut: SkyLut,
+    sky_backdrop: Vec<u32>,
+    has_sky_backdrop: bool,
     pending_clear: Option<u32>,
+    pending_depth_clear: bool,
     clean_clear: Option<u32>,
     flashlight: Option<FlashlightSpec>,
+    time_sec: f32,
     num_threads: usize,
+    pool: Option<rayon::ThreadPool>,
     hiz_enabled: bool,
 }
 
@@ -452,20 +476,36 @@ impl Framebuffer {
             strip_hiz.push(BandHiZ::new(width, rows));
         }
         let strip_bins = (0..num_strips).map(|_| Vec::with_capacity(256)).collect();
+        let strip_trans_bins = (0..num_strips).map(|_| Vec::with_capacity(64)).collect();
+        let pool = if num_threads > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .ok()
+        } else {
+            None
+        };
         Self {
             width,
             height,
             color: vec![0; width * height],
             inv_z: vec![0.0; width * height],
             projected: Vec::with_capacity(1024),
+            trans_projected: Vec::with_capacity(256),
             visible_indices: Vec::with_capacity(1024),
             strip_hiz,
             strip_bins,
+            strip_trans_bins,
             sky_lut: SkyLut::default(),
+            sky_backdrop: Vec::new(),
+            has_sky_backdrop: false,
             pending_clear: None,
+            pending_depth_clear: false,
             clean_clear: None,
             flashlight: None,
+            time_sec: 0.0,
             num_threads,
+            pool,
             hiz_enabled: true,
         }
     }
@@ -474,7 +514,9 @@ impl Framebuffer {
         let packed = pack_rgb(rgb[0], rgb[1], rgb[2]);
         self.color.fill(packed);
         self.inv_z.fill(0.0);
+        self.has_sky_backdrop = false;
         self.pending_clear = None;
+        self.pending_depth_clear = false;
         self.clean_clear = Some(packed);
     }
 
@@ -482,13 +524,33 @@ impl Framebuffer {
     /// so each 32-row strip is cleared directly in L2 cache before rasterization.
     pub fn clear_deferred(&mut self, rgb: [u8; 3]) {
         let packed = pack_rgb(rgb[0], rgb[1], rgb[2]);
+        self.has_sky_backdrop = false;
         self.pending_clear = Some(packed);
+        self.pending_depth_clear = false;
         self.clean_clear = Some(packed);
+    }
+
+    /// Snapshots the rendered 3D skybox into `sky_backdrop` (used by `SKY_TEX` portals)
+    /// and schedules a depth-only clear in L2 cache before rasterizing the main world.
+    pub fn capture_skybox_and_clear_depth(&mut self) {
+        if self.sky_backdrop.len() != self.color.len() {
+            self.sky_backdrop.resize(self.color.len(), 0);
+        }
+        self.sky_backdrop.copy_from_slice(&self.color);
+        self.has_sky_backdrop = true;
+        self.pending_clear = None;
+        self.pending_depth_clear = true;
+        self.clean_clear = Some(0);
     }
 
     /// Sets the analytical camera-mounted spotlight used on lightmapped spans.
     pub fn set_flashlight(&mut self, fl: Option<FlashlightSpec>) {
         self.flashlight = fl;
+    }
+
+    /// Sets elapsed scene time in seconds for animated `MaterialFlags::SCROLL_UV` surfaces.
+    pub fn set_time(&mut self, time_sec: f32) {
+        self.time_sec = time_sec;
     }
 
     /// Renders multiplicative shadow decals using read-only depth-band testing against `inv_z`.
@@ -913,6 +975,10 @@ impl Framebuffer {
             None
         };
         let mut has_sky = false;
+        let use_sky_backdrop = self.has_sky_backdrop
+            && !cfg.debug_slivers
+            && self.sky_backdrop.len() == self.color.len();
+        let time_sec = self.time_sec;
 
         // Phase 1: cull, clip against near plane, shade, and project into a reusable buffer.
         if let Some(bvh) = bvh {
@@ -932,7 +998,9 @@ impl Framebuffer {
         }
 
         let projected_vec = &mut self.projected;
+        let trans_projected_vec = &mut self.trans_projected;
         projected_vec.clear();
+        trans_projected_vec.clear();
         let mut process_tri = |tri_idx: usize, tri: &Tri| {
             if let Some(row) = pvs_row
                 && !PvsData::is_tri_visible(row, tri_idx)
@@ -946,21 +1014,41 @@ impl Framebuffer {
                 return;
             }
 
+            let (du_scroll, dv_scroll) = if tri.mat_flags.contains(MaterialFlags::SCROLL_UV)
+                && !cfg.debug_slivers
+                && tri.tex_id != NO_TEX
+                && tri.tex_id != SKY_TEX
+                && (tri.tex_id as usize) < textures.len()
+            {
+                let t = &textures[tri.tex_id as usize];
+                let [sx, sy] = if tri.scroll_uv == [0, 0] {
+                    [8i8, 0i8]
+                } else {
+                    tri.scroll_uv
+                };
+                let su = (f32::from(sx) * (1.0 / 32.0) * time_sec).rem_euclid(1.0) * t.width as f32;
+                let sv =
+                    (f32::from(sy) * (1.0 / 32.0) * time_sec).rem_euclid(1.0) * t.height as f32;
+                (su, sv)
+            } else {
+                (0.0, 0.0)
+            };
+
             let v0 = ClipVert {
                 pos: cam.world_to_view(tri.p0, right, up, forward),
-                uv: tri.uv0,
+                uv: [tri.uv0[0] + du_scroll, tri.uv0[1] + dv_scroll],
                 lm_uv: tri.lm_uv[0],
                 rgb: vlight_to_f32(tri.vlight[0]),
             };
             let v1 = ClipVert {
                 pos: cam.world_to_view(tri.p1, right, up, forward),
-                uv: tri.uv1,
+                uv: [tri.uv1[0] + du_scroll, tri.uv1[1] + dv_scroll],
                 lm_uv: tri.lm_uv[1],
                 rgb: vlight_to_f32(tri.vlight[1]),
             };
             let v2 = ClipVert {
                 pos: cam.world_to_view(tri.p2, right, up, forward),
-                uv: tri.uv2,
+                uv: [tri.uv2[0] + du_scroll, tri.uv2[1] + dv_scroll],
                 lm_uv: tri.lm_uv[2],
                 rgb: vlight_to_f32(tri.vlight[2]),
             };
@@ -973,7 +1061,7 @@ impl Framebuffer {
             let ndotl = n.dot(cfg.light_dir).max(0.0);
             let is_sky_tri = tri.tex_id == SKY_TEX && !cfg.debug_slivers;
             let tex_id = if is_sky_tri {
-                if active_sky_tex.is_some() {
+                if use_sky_backdrop || active_sky_tex.is_some() {
                     SKY_TEX
                 } else {
                     NO_TEX
@@ -988,19 +1076,41 @@ impl Framebuffer {
                 NO_TEX
             };
 
+            let blend = if is_sky_tri || cfg.debug_slivers {
+                BlendMode::Opaque
+            } else if tri.mat_flags.contains(MaterialFlags::ADDITIVE) {
+                BlendMode::Additive
+            } else if tri.mat_flags.contains(MaterialFlags::TRANSLUCENT) || tri.opacity < 255 {
+                BlendMode::Translucent
+            } else if tri.mat_flags.contains(MaterialFlags::MASKED)
+                && tex_id != NO_TEX
+                && textures[tex_id as usize].has_alpha
+            {
+                BlendMode::Masked
+            } else {
+                BlendMode::Opaque
+            };
+            let is_unlit = !cfg.debug_slivers
+                && (tri.mat_flags.contains(MaterialFlags::UNLIT) || blend == BlendMode::Additive);
+            let opacity256 = u32::from(tri.opacity) + (u32::from(tri.opacity) >> 7);
+            if matches!(blend, BlendMode::Translucent | BlendMode::Additive) && opacity256 == 0 {
+                return;
+            }
+
             let use_lightmap = cfg.vertex_lighting
                 && !cfg.debug_slivers
                 && !is_sky_tri
+                && !is_unlit
                 && lm_view.is_some()
                 && tri.lm_uv[0][0] >= 0.0;
             let use_gouraud = if use_lightmap {
                 // Only pay per-pixel Gouraud when dynamic light actually touches this triangle.
                 tri.vlight != [[0, 0, 0]; 3]
             } else {
-                cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri
+                cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri && !is_unlit
             };
             let use_specular =
-                cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && n.y > 0.7;
+                cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && !is_unlit && n.y > 0.7;
             let use_flashlight = use_lightmap && flashlight.enabled;
             let nv = if use_specular || use_flashlight {
                 [n.dot(right), n.dot(up), n.dot(forward)]
@@ -1009,7 +1119,7 @@ impl Framebuffer {
             };
             let (shade256, solid_packed) = if tex_id == SKY_TEX {
                 (256, 0)
-            } else if is_sky_tri {
+            } else if is_sky_tri || is_unlit {
                 (256, pack_rgb(tri.color[0], tri.color[1], tri.color[2]))
             } else if use_gouraud || use_lightmap {
                 let solid = if tex_id == NO_TEX {
@@ -1049,6 +1159,8 @@ impl Framebuffer {
                 use_lightmap,
                 use_specular,
                 use_flashlight,
+                blend,
+                opacity256,
                 nv,
             };
 
@@ -1057,7 +1169,11 @@ impl Framebuffer {
                     if tex_id == SKY_TEX {
                         has_sky = true;
                     }
-                    projected_vec.push(proj);
+                    if matches!(blend, BlendMode::Translucent | BlendMode::Additive) {
+                        trans_projected_vec.push(proj);
+                    } else {
+                        projected_vec.push(proj);
+                    }
                 }
             }
         };
@@ -1073,11 +1189,15 @@ impl Framebuffer {
         }
 
         let pending_clear = self.pending_clear.take();
+        let pending_depth_clear = self.pending_depth_clear;
+        self.pending_depth_clear = false;
         let clean_clear = self.clean_clear.take();
-        let drawn = projected_vec.len();
+        let drawn = projected_vec.len() + trans_projected_vec.len();
         if drawn == 0 {
             if let Some(packed) = pending_clear {
                 self.color.fill(packed);
+                self.inv_z.fill(0.0);
+            } else if pending_depth_clear {
                 self.inv_z.fill(0.0);
             }
             return 0;
@@ -1085,8 +1205,10 @@ impl Framebuffer {
 
         // Front-to-back sort (largest 1/z sum first) so nearer walls reject background overdraw.
         projected_vec.sort_unstable_by(|a, b| b.sort_iz.total_cmp(&a.sort_iz));
+        // Back-to-front sort (smallest 1/z sum first) for proper alpha/additive compositing.
+        trans_projected_vec.sort_unstable_by(|a, b| a.sort_iz.total_cmp(&b.sort_iz));
 
-        if has_sky && let Some(sky_id) = active_sky_tex {
+        if has_sky && !use_sky_backdrop && let Some(sky_id) = active_sky_tex {
             build_sky_lut(
                 &mut self.sky_lut,
                 sky_id,
@@ -1107,6 +1229,17 @@ impl Framebuffer {
                 bin.push(idx_u32);
             }
         }
+        for bin in &mut self.strip_trans_bins {
+            bin.clear();
+        }
+        for (idx, tri) in self.trans_projected.iter().enumerate() {
+            let b0 = tri.min_y / STRIP_ROWS;
+            let b1 = tri.max_y / STRIP_ROWS;
+            let idx_u32 = idx as u32;
+            for bin in &mut self.strip_trans_bins[b0..=b1] {
+                bin.push(idx_u32);
+            }
+        }
 
         // Phase 2: rasterize L2-sized horizontal strips in place without buffer copies.
         let width = self.width;
@@ -1114,12 +1247,15 @@ impl Framebuffer {
         let pass = StripPass {
             width,
             pending_clear,
+            pending_depth_clear,
             was_clean_clear: clean_clear.is_some(),
             hiz_enabled: self.hiz_enabled,
             ctx: RasterCtx {
                 projected: &self.projected,
+                trans_projected: &self.trans_projected,
                 textures,
                 sky_lut: &self.sky_lut,
+                sky_backdrop: use_sky_backdrop.then_some(self.sky_backdrop.as_slice()),
                 lightmap: lm_view,
                 fog,
                 spec,
@@ -1133,32 +1269,48 @@ impl Framebuffer {
             self.num_threads.min(self.strip_bins.len())
         };
 
-        let jobs = self
-            .color
-            .chunks_mut(strip_px)
-            .zip(self.inv_z.chunks_mut(strip_px))
-            .zip(self.strip_hiz.iter_mut())
-            .zip(self.strip_bins.iter())
-            .enumerate()
-            .map(|(strip_idx, (((color, inv_z), hiz), bin))| StripJob {
-                y0: strip_idx * STRIP_ROWS,
-                color,
-                inv_z,
-                hiz,
-                bin: bin.as_slice(),
-            });
-
-        if active_threads <= 1 {
-            for job in jobs {
+        if active_threads <= 1 || self.pool.is_none() {
+            for (strip_idx, ((((color, inv_z), hiz), bin), trans_bin)) in self
+                .color
+                .chunks_mut(strip_px)
+                .zip(self.inv_z.chunks_mut(strip_px))
+                .zip(self.strip_hiz.iter_mut())
+                .zip(self.strip_bins.iter())
+                .zip(self.strip_trans_bins.iter())
+                .enumerate()
+            {
+                let job = StripJob {
+                    y0: strip_idx * STRIP_ROWS,
+                    color,
+                    inv_z,
+                    hiz,
+                    bin: bin.as_slice(),
+                    trans_bin: trans_bin.as_slice(),
+                };
                 process_strip(job, pass);
             }
-        } else {
-            let queue = Mutex::new(jobs);
-            thread::scope(|s| {
-                for _ in 1..active_threads {
-                    s.spawn(|| drain_strip_queue(&queue, pass));
-                }
-                drain_strip_queue(&queue, pass);
+        } else if let Some(pool) = self.pool.as_ref() {
+            pool.install(|| {
+                self.color
+                    .par_chunks_mut(strip_px)
+                    .zip(self.inv_z.par_chunks_mut(strip_px))
+                    .zip(self.strip_hiz.par_iter_mut())
+                    .zip(self.strip_bins.par_iter())
+                    .zip(self.strip_trans_bins.par_iter())
+                    .enumerate()
+                    .for_each(|(strip_idx, ((((color, inv_z), hiz), bin), trans_bin))| {
+                        process_strip(
+                            StripJob {
+                                y0: strip_idx * STRIP_ROWS,
+                                color,
+                                inv_z,
+                                hiz,
+                                bin: bin.as_slice(),
+                                trans_bin: trans_bin.as_slice(),
+                            },
+                            pass,
+                        );
+                    });
             });
         }
 
@@ -1348,6 +1500,8 @@ fn project_tri(
         use_lightmap: style.use_lightmap,
         use_specular: style.use_specular,
         use_flashlight: style.use_flashlight && max_iz > ctx.fl_inv_range,
+        blend: style.blend,
+        opacity256: style.opacity256,
     })
 }
 
@@ -1521,11 +1675,27 @@ fn rasterize_band<const USE_HIZ: bool>(
         }
 
         if tri.tex_id == SKY_TEX {
-            let tex = &ctx.textures[ctx.sky_lut.tex_id as usize];
-            scan_sky(band, y0, y1, tri, tex, ctx.sky_lut);
+            if let Some(backdrop) = ctx.sky_backdrop {
+                scan_sky_backdrop(band, y0, y1, tri, backdrop);
+            } else {
+                let tex = &ctx.textures[ctx.sky_lut.tex_id as usize];
+                scan_sky(band, y0, y1, tri, tex, ctx.sky_lut);
+            }
         } else if tri.tex_id != NO_TEX {
             let tex = &ctx.textures[tri.tex_id as usize];
-            if tri.use_lightmap {
+            if tri.blend == BlendMode::Masked {
+                scan_textured_masked(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    tex,
+                    ctx.lightmap,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                );
+            } else if tri.use_lightmap {
                 dispatch_textured::<true>(band, y0, y1, tri, tex, ctx);
             } else {
                 dispatch_textured::<false>(band, y0, y1, tri, tex, ctx);
@@ -1565,6 +1735,53 @@ fn rasterize_band<const USE_HIZ: bool>(
                 }
             }
         }
+    }
+}
+
+fn rasterize_translucent_band<const USE_HIZ: bool>(
+    band: &mut Band<'_>,
+    tri_indices: &[u32],
+    ctx: RasterCtx<'_>,
+) {
+    let band_rows = band.color.len() / band.width;
+    if band_rows == 0 {
+        return;
+    }
+    let band_y0 = band.y0;
+    let band_y1 = band_y0 + band_rows - 1;
+
+    for &tri_idx in tri_indices {
+        let tri = &ctx.trans_projected[tri_idx as usize];
+        let y0 = tri.min_y.max(band_y0);
+        let y1 = tri.max_y.min(band_y1);
+
+        if USE_HIZ
+            && band.hiz.is_occluded(
+                band.inv_z,
+                band.width,
+                band_rows,
+                tri.min_x,
+                tri.max_x,
+                y0 - band_y0,
+                y1 - band_y0,
+                tri.max_iz,
+            )
+        {
+            continue;
+        }
+
+        let tex = (tri.tex_id != NO_TEX).then(|| &ctx.textures[tri.tex_id as usize]);
+        scan_translucent(
+            band,
+            y0,
+            y1,
+            tri,
+            tex,
+            ctx.lightmap,
+            ctx.fog,
+            ctx.spec,
+            ctx.flashlight,
+        );
     }
 }
 
@@ -1886,6 +2103,46 @@ fn make_scanline_light_stepper(
         b: ((b_row + tri.db_dx * off1).clamp(0.0, 256.0) * 65536.0) as i32,
     };
     LightStepper16::new(start, end, (x_end - x_start) as i32)
+}
+
+fn scan_sky_backdrop(
+    band: &mut Band<'_>,
+    y0: usize,
+    y1: usize,
+    tri: &ProjectedTri,
+    backdrop: &[u32],
+) {
+    for y in y0..=y1 {
+        let dy = (y - tri.min_y) as f32;
+        let e0_row = tri.e0_base + tri.dy0 * dy;
+        let e1_row = tri.e1_base + tri.dy1 * dy;
+        let e2_row = tri.e2_base + tri.dy2 * dy;
+        if let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) {
+            let iz_row = tri.iz_base + tri.diz_dy * dy;
+            let local_row = (y - band.y0) * band.width;
+            let full_row = y * band.width;
+            let inv_z_slice = &mut band.inv_z[local_row + x_start..=local_row + x_end];
+            let color_slice = &mut band.color[local_row + x_start..=local_row + x_end];
+            let bg_slice = &backdrop[full_row + x_start..=full_row + x_end];
+            let mut iz = iz_row + tri.diz_dx * ((x_start - tri.min_x) as f32);
+            let mut wrote = false;
+            for ((iz_cell, col_cell), &bg) in inv_z_slice
+                .iter_mut()
+                .zip(color_slice.iter_mut())
+                .zip(bg_slice.iter())
+            {
+                if iz > *iz_cell {
+                    *iz_cell = iz;
+                    *col_cell = bg;
+                    wrote = true;
+                }
+                iz += tri.diz_dx;
+            }
+            if wrote {
+                band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
+            }
+        }
+    }
 }
 
 fn scan_sky(
@@ -2569,6 +2826,650 @@ fn scan_textured<
     }
 }
 
+/// Alpha-tested cutout (`BlendMode::Masked`) scanline rasterizer for grates, fences, and foliage.
+/// Writes color and `inv_z` only where texel alpha >= 128 so Hi-Z stays conservative.
+#[allow(clippy::too_many_arguments)]
+fn scan_textured_masked(
+    band: &mut Band<'_>,
+    y0: usize,
+    y1: usize,
+    tri: &ProjectedTri,
+    tex: &Texture,
+    lm: Option<LightmapView<'_>>,
+    fog: FogParams,
+    spec: SpecParams,
+    fl: FlashlightParams,
+) {
+    let pow2 = tex.pow2.is_some();
+    let use_lm = tri.use_lightmap && lm.is_some();
+    let use_gouraud = tri.use_gouraud;
+    let use_spec = tri.use_specular;
+    let need_fog = tri.need_fog;
+    let shade256 = tri.shade256;
+    let tw = tex.width;
+    let tw_i32 = tex.width as i32;
+    let th_i32 = tex.height as i32;
+
+    for y in y0..=y1 {
+        let dy = (y - tri.min_y) as f32;
+        let e0_row = tri.e0_base + tri.dy0 * dy;
+        let e1_row = tri.e1_base + tri.dy1 * dy;
+        let e2_row = tri.e2_base + tri.dy2 * dy;
+        let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) else {
+            continue;
+        };
+
+        let mut light_step = if use_gouraud {
+            make_scanline_light_stepper(tri, dy, x_start, x_end)
+        } else {
+            LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+        };
+        let local_row = (y - band.y0) * band.width;
+        let off = (x_start - tri.min_x) as f32;
+        let mut iz = tri.iz_base + tri.diz_dy * dy + tri.diz_dx * off;
+        let mut uz = tri.uz_base + tri.duz_dy * dy + tri.duz_dx * off;
+        let mut vz = tri.vz_base + tri.dvz_dy * dy + tri.dvz_dx * off;
+        let mut z0 = 1.0 / iz.max(1e-7);
+        let mut u0 = uz * z0;
+        let mut v0 = vz * z0;
+        let mut lmuz = if use_lm {
+            tri.lmuz_base + tri.dlmuz_dy * dy + tri.dlmuz_dx * off
+        } else {
+            0.0
+        };
+        let mut lmvz = if use_lm {
+            tri.lmvz_base + tri.dlmvz_dy * dy + tri.dlmvz_dx * off
+        } else {
+            0.0
+        };
+        let py = y as f32 + 0.5;
+        let mut lm_rgb0 = if use_lm {
+            let base = sample_lightmap_bilinear(
+                lm.unwrap(),
+                fast_floor_i64(lmuz * z0 * 65536.0),
+                fast_floor_i64(lmvz * z0 * 65536.0),
+            );
+            if tri.use_flashlight {
+                add_rgb256(
+                    base,
+                    eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                )
+            } else {
+                base
+            }
+        } else {
+            (0, 0, 0)
+        };
+        let mut spec0 = if use_spec {
+            eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+        } else {
+            0.0
+        };
+
+        let mut x = x_start;
+        let total_end = x_end + 1;
+        let mut wrote = false;
+        while x < total_end {
+            let remaining = total_end - x;
+            let chunk = remaining.min(SPAN_SIZE);
+            let end_x = x + chunk;
+
+            let (du, dv, z1_span, next_state) = if remaining > SPAN_SIZE {
+                let iz_n = iz + tri.diz_dx * (SPAN_SIZE as f32);
+                let uz_n = uz + tri.duz_dx * (SPAN_SIZE as f32);
+                let vz_n = vz + tri.dvz_dx * (SPAN_SIZE as f32);
+                let z1 = 1.0 / iz_n.max(1e-7);
+                let u1 = uz_n * z1;
+                let v1 = vz_n * z1;
+                (
+                    (u1 - u0) * INV_SPAN_SIZE,
+                    (v1 - v0) * INV_SPAN_SIZE,
+                    z1,
+                    Some((iz_n, uz_n, vz_n, z1, u1, v1)),
+                )
+            } else if chunk > 1 {
+                let steps = (chunk - 1) as f32;
+                let z1 = 1.0 / (iz + tri.diz_dx * steps).max(1e-7);
+                let u1 = (uz + tri.duz_dx * steps) * z1;
+                let v1 = (vz + tri.dvz_dx * steps) * z1;
+                let inv_s = 1.0 / steps;
+                ((u1 - u0) * inv_s, (v1 - v0) * inv_s, z1, None)
+            } else {
+                (0.0, 0.0, z0, None)
+            };
+
+            let mut next_lm = None;
+            let mut lm_step = if use_lm {
+                let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
+                    let lmuz_n = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
+                    let lmvz_n = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
+                    let base1 = sample_lightmap_bilinear(
+                        lm.unwrap(),
+                        fast_floor_i64(lmuz_n * z1_span * 65536.0),
+                        fast_floor_i64(lmvz_n * z1_span * 65536.0),
+                    );
+                    let rgb1 = if tri.use_flashlight {
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                        )
+                    } else {
+                        base1
+                    };
+                    next_lm = Some((lmuz_n, lmvz_n, rgb1));
+                    (rgb1, SPAN_SIZE as i32)
+                } else if chunk > 1 {
+                    let steps = (chunk - 1) as f32;
+                    let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
+                    let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
+                    let base1 = sample_lightmap_bilinear(
+                        lm.unwrap(),
+                        fast_floor_i64(lmu1 * 65536.0),
+                        fast_floor_i64(lmv1 * 65536.0),
+                    );
+                    let rgb1 = if tri.use_flashlight {
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1_span, tri.nv, fl),
+                        )
+                    } else {
+                        base1
+                    };
+                    (rgb1, (chunk - 1) as i32)
+                } else {
+                    (lm_rgb0, 0)
+                };
+                LightStepper16::new(
+                    RgbLightFp16 {
+                        r: (lm_rgb0.0 as i32) << 16,
+                        g: (lm_rgb0.1 as i32) << 16,
+                        b: (lm_rgb0.2 as i32) << 16,
+                    },
+                    RgbLightFp16 {
+                        r: (lm_rgb1.0 as i32) << 16,
+                        g: (lm_rgb1.1 as i32) << 16,
+                        b: (lm_rgb1.2 as i32) << 16,
+                    },
+                    span_steps,
+                )
+            } else {
+                LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+            };
+
+            let (mut spec_fp, dspec_fp, next_spec) = if use_spec {
+                let (dspec, next_s) = if remaining > SPAN_SIZE {
+                    let s1 = eval_blinn_phong(end_x as f32 + 0.5, py, tri.nv, spec);
+                    ((s1 - spec0) * INV_SPAN_SIZE, Some(s1))
+                } else if chunk > 1 {
+                    let s1 = eval_blinn_phong((end_x - 1) as f32 + 0.5, py, tri.nv, spec);
+                    ((s1 - spec0) / ((chunk - 1) as f32), None)
+                } else {
+                    (0.0, None)
+                };
+                ((spec0 * 65536.0) as i32, (dspec * 65536.0) as i32, next_s)
+            } else {
+                (0, 0, None)
+            };
+
+            let (pixels, w_mask, h_mask, w_shift, uv_shift) = if pow2 {
+                let du_dy = (tri.duz_dy - u0 * tri.diz_dy) * z0;
+                let dv_dy = (tri.dvz_dy - v0 * tri.diz_dy) * z0;
+                let rho2 = (du * du + dv * dv).max(du_dy * du_dy + dv_dy * dv_dy);
+                let (px, wm, hm, ws, actual_mip) = tex.pow2_mip(mip_from_rho2(rho2));
+                (px, wm, hm, ws, 16 + actual_mip)
+            } else {
+                (tex.pixels.as_slice(), 0, 0, 0, 16)
+            };
+            let px_mask = pixels.len().wrapping_sub(1);
+            let mut u_fp = fast_floor_i64(u0 * 65536.0);
+            let mut v_fp = fast_floor_i64(v0 * 65536.0);
+            let du_fp = fast_round_i64(du * 65536.0);
+            let dv_fp = fast_round_i64(dv * 65536.0);
+            let mut cur_iz = iz;
+
+            let inv_z_slice = &mut band.inv_z[local_row + x..local_row + end_x];
+            let color_slice = &mut band.color[local_row + x..local_row + end_x];
+            for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
+                let (lr, lg, lb) = if use_gouraud {
+                    light_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
+                let (mr, mg, mb) = if use_lm {
+                    lm_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
+                if cur_iz > *iz_cell {
+                    let texel = if pow2 {
+                        let tx = ((u_fp >> uv_shift) as usize) & w_mask;
+                        let ty = ((v_fp >> uv_shift) as usize) & h_mask;
+                        pixels[((ty << w_shift) | tx) & px_mask]
+                    } else {
+                        let tx = ((u_fp >> 16) as i32).rem_euclid(tw_i32) as usize;
+                        let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
+                        pixels[ty * tw + tx]
+                    };
+                    if (texel >> 24) >= 128 {
+                        *iz_cell = cur_iz;
+                        wrote = true;
+                        if need_fog && cur_iz <= fog.iz_far {
+                            *col_cell = fog.packed;
+                        } else {
+                            let lit = if use_lm || use_gouraud {
+                                let (fr, fg, fb) = if use_lm {
+                                    if use_gouraud {
+                                        ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
+                                    } else {
+                                        (mr, mg, mb)
+                                    }
+                                } else {
+                                    (lr, lg, lb)
+                                };
+                                let m = modulate_xrgb8888(texel, fr, fg, fb);
+                                if use_spec {
+                                    let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                    add_specular_packed(m, s256, fr, fg, fb)
+                                } else {
+                                    m
+                                }
+                            } else {
+                                let m = scale_packed(texel, shade256);
+                                if use_spec {
+                                    let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                    add_specular_packed(m, s256, shade256, shade256, shade256)
+                                } else {
+                                    m
+                                }
+                            };
+                            *col_cell = if need_fog && cur_iz < fog.iz_near {
+                                let t256 = ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
+                                lerp_packed(lit, fog.packed, t256.min(256))
+                            } else {
+                                lit
+                            };
+                        }
+                    }
+                }
+                cur_iz += tri.diz_dx;
+                u_fp = u_fp.wrapping_add(du_fp);
+                v_fp = v_fp.wrapping_add(dv_fp);
+                if use_spec {
+                    spec_fp = spec_fp.wrapping_add(dspec_fp);
+                }
+            }
+
+            if let Some((iz_n, uz_n, vz_n, z1, u1, v1)) = next_state {
+                iz = iz_n;
+                uz = uz_n;
+                vz = vz_n;
+                z0 = z1;
+                u0 = u1;
+                v0 = v1;
+            }
+            if let Some((lmuz_n, lmvz_n, rgb1)) = next_lm {
+                lmuz = lmuz_n;
+                lmvz = lmvz_n;
+                lm_rgb0 = rgb1;
+            }
+            if let Some(s1) = next_spec {
+                spec0 = s1;
+            }
+            x = end_x;
+        }
+        if wrote {
+            band.hiz.mark_row_dirty(y - band.y0, x_start, x_end);
+        }
+    }
+}
+
+/// Back-to-front translucent (`BlendMode::Translucent`) and additive (`BlendMode::Additive`)
+/// scanline rasterizer with read-only Z-testing against `band.inv_z`.
+#[allow(clippy::too_many_arguments)]
+fn scan_translucent(
+    band: &mut Band<'_>,
+    y0: usize,
+    y1: usize,
+    tri: &ProjectedTri,
+    tex: Option<&Texture>,
+    lm: Option<LightmapView<'_>>,
+    fog: FogParams,
+    spec: SpecParams,
+    fl: FlashlightParams,
+) {
+    let is_additive = tri.blend == BlendMode::Additive;
+    let use_lm = tri.use_lightmap && lm.is_some();
+    let use_gouraud = tri.use_gouraud;
+    let use_spec = tri.use_specular;
+    let need_fog = tri.need_fog;
+    let shade256 = tri.shade256;
+    let solid_packed = tri.solid_packed;
+    let op256 = tri.opacity256;
+    let (pow2, tw, tw_i32, th_i32, tex_has_alpha) = match tex {
+        Some(t) => (
+            t.pow2.is_some(),
+            t.width,
+            t.width as i32,
+            t.height as i32,
+            t.has_alpha,
+        ),
+        None => (false, 0, 0, 0, false),
+    };
+
+    for y in y0..=y1 {
+        let dy = (y - tri.min_y) as f32;
+        let e0_row = tri.e0_base + tri.dy0 * dy;
+        let e1_row = tri.e1_base + tri.dy1 * dy;
+        let e2_row = tri.e2_base + tri.dy2 * dy;
+        let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) else {
+            continue;
+        };
+
+        let mut light_step = if use_gouraud {
+            make_scanline_light_stepper(tri, dy, x_start, x_end)
+        } else {
+            LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+        };
+        let local_row = (y - band.y0) * band.width;
+        let off = (x_start - tri.min_x) as f32;
+        let mut iz = tri.iz_base + tri.diz_dy * dy + tri.diz_dx * off;
+        let mut uz = if tex.is_some() {
+            tri.uz_base + tri.duz_dy * dy + tri.duz_dx * off
+        } else {
+            0.0
+        };
+        let mut vz = if tex.is_some() {
+            tri.vz_base + tri.dvz_dy * dy + tri.dvz_dx * off
+        } else {
+            0.0
+        };
+        let mut z0 = 1.0 / iz.max(1e-7);
+        let mut u0 = uz * z0;
+        let mut v0 = vz * z0;
+        let mut lmuz = if use_lm {
+            tri.lmuz_base + tri.dlmuz_dy * dy + tri.dlmuz_dx * off
+        } else {
+            0.0
+        };
+        let mut lmvz = if use_lm {
+            tri.lmvz_base + tri.dlmvz_dy * dy + tri.dlmvz_dx * off
+        } else {
+            0.0
+        };
+        let py = y as f32 + 0.5;
+        let mut lm_rgb0 = if use_lm {
+            let base = sample_lightmap_bilinear(
+                lm.unwrap(),
+                fast_floor_i64(lmuz * z0 * 65536.0),
+                fast_floor_i64(lmvz * z0 * 65536.0),
+            );
+            if tri.use_flashlight {
+                add_rgb256(
+                    base,
+                    eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                )
+            } else {
+                base
+            }
+        } else {
+            (0, 0, 0)
+        };
+        let mut spec0 = if use_spec {
+            eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+        } else {
+            0.0
+        };
+
+        let mut x = x_start;
+        let total_end = x_end + 1;
+        while x < total_end {
+            let remaining = total_end - x;
+            let chunk = remaining.min(SPAN_SIZE);
+            let end_x = x + chunk;
+
+            let (du, dv, z1_span, next_state) = if remaining > SPAN_SIZE {
+                let iz_n = iz + tri.diz_dx * (SPAN_SIZE as f32);
+                let uz_n = uz + tri.duz_dx * (SPAN_SIZE as f32);
+                let vz_n = vz + tri.dvz_dx * (SPAN_SIZE as f32);
+                let z1 = 1.0 / iz_n.max(1e-7);
+                let u1 = uz_n * z1;
+                let v1 = vz_n * z1;
+                (
+                    (u1 - u0) * INV_SPAN_SIZE,
+                    (v1 - v0) * INV_SPAN_SIZE,
+                    z1,
+                    Some((iz_n, uz_n, vz_n, z1, u1, v1)),
+                )
+            } else if chunk > 1 {
+                let steps = (chunk - 1) as f32;
+                let z1 = 1.0 / (iz + tri.diz_dx * steps).max(1e-7);
+                let u1 = (uz + tri.duz_dx * steps) * z1;
+                let v1 = (vz + tri.dvz_dx * steps) * z1;
+                let inv_s = 1.0 / steps;
+                ((u1 - u0) * inv_s, (v1 - v0) * inv_s, z1, None)
+            } else {
+                (0.0, 0.0, z0, None)
+            };
+
+            let mut next_lm = None;
+            let mut lm_step = if use_lm {
+                let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
+                    let lmuz_n = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
+                    let lmvz_n = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
+                    let base1 = sample_lightmap_bilinear(
+                        lm.unwrap(),
+                        fast_floor_i64(lmuz_n * z1_span * 65536.0),
+                        fast_floor_i64(lmvz_n * z1_span * 65536.0),
+                    );
+                    let rgb1 = if tri.use_flashlight {
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                        )
+                    } else {
+                        base1
+                    };
+                    next_lm = Some((lmuz_n, lmvz_n, rgb1));
+                    (rgb1, SPAN_SIZE as i32)
+                } else if chunk > 1 {
+                    let steps = (chunk - 1) as f32;
+                    let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
+                    let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
+                    let base1 = sample_lightmap_bilinear(
+                        lm.unwrap(),
+                        fast_floor_i64(lmu1 * 65536.0),
+                        fast_floor_i64(lmv1 * 65536.0),
+                    );
+                    let rgb1 = if tri.use_flashlight {
+                        add_rgb256(
+                            base1,
+                            eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1_span, tri.nv, fl),
+                        )
+                    } else {
+                        base1
+                    };
+                    (rgb1, (chunk - 1) as i32)
+                } else {
+                    (lm_rgb0, 0)
+                };
+                LightStepper16::new(
+                    RgbLightFp16 {
+                        r: (lm_rgb0.0 as i32) << 16,
+                        g: (lm_rgb0.1 as i32) << 16,
+                        b: (lm_rgb0.2 as i32) << 16,
+                    },
+                    RgbLightFp16 {
+                        r: (lm_rgb1.0 as i32) << 16,
+                        g: (lm_rgb1.1 as i32) << 16,
+                        b: (lm_rgb1.2 as i32) << 16,
+                    },
+                    span_steps,
+                )
+            } else {
+                LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
+            };
+
+            let (mut spec_fp, dspec_fp, next_spec) = if use_spec {
+                let (dspec, next_s) = if remaining > SPAN_SIZE {
+                    let s1 = eval_blinn_phong(end_x as f32 + 0.5, py, tri.nv, spec);
+                    ((s1 - spec0) * INV_SPAN_SIZE, Some(s1))
+                } else if chunk > 1 {
+                    let s1 = eval_blinn_phong((end_x - 1) as f32 + 0.5, py, tri.nv, spec);
+                    ((s1 - spec0) / ((chunk - 1) as f32), None)
+                } else {
+                    (0.0, None)
+                };
+                ((spec0 * 65536.0) as i32, (dspec * 65536.0) as i32, next_s)
+            } else {
+                (0, 0, None)
+            };
+
+            let (pixels, w_mask, h_mask, w_shift, uv_shift) = match tex {
+                Some(t) if pow2 => {
+                    let du_dy = (tri.duz_dy - u0 * tri.diz_dy) * z0;
+                    let dv_dy = (tri.dvz_dy - v0 * tri.diz_dy) * z0;
+                    let rho2 = (du * du + dv * dv).max(du_dy * du_dy + dv_dy * dv_dy);
+                    let (px, wm, hm, ws, actual_mip) = t.pow2_mip(mip_from_rho2(rho2));
+                    (px, wm, hm, ws, 16 + actual_mip)
+                }
+                Some(t) => (t.pixels.as_slice(), 0, 0, 0, 16),
+                None => (&[][..], 0, 0, 0, 16),
+            };
+            let px_mask = pixels.len().wrapping_sub(1);
+            let mut u_fp = fast_floor_i64(u0 * 65536.0);
+            let mut v_fp = fast_floor_i64(v0 * 65536.0);
+            let du_fp = fast_round_i64(du * 65536.0);
+            let dv_fp = fast_round_i64(dv * 65536.0);
+            let mut cur_iz = iz;
+
+            let inv_z_slice = &band.inv_z[local_row + x..local_row + end_x];
+            let color_slice = &mut band.color[local_row + x..local_row + end_x];
+            for (&iz_cell, col_cell) in inv_z_slice.iter().zip(color_slice.iter_mut()) {
+                let (lr, lg, lb) = if use_gouraud {
+                    light_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
+                let (mr, mg, mb) = if use_lm {
+                    lm_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
+                if cur_iz > iz_cell {
+                    let (base_col, alpha256) = if tex.is_some() {
+                        let texel = if pow2 {
+                            let tx = ((u_fp >> uv_shift) as usize) & w_mask;
+                            let ty = ((v_fp >> uv_shift) as usize) & h_mask;
+                            pixels[((ty << w_shift) | tx) & px_mask]
+                        } else {
+                            let tx = ((u_fp >> 16) as i32).rem_euclid(tw_i32) as usize;
+                            let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
+                            pixels[ty * tw + tx]
+                        };
+                        let a256 = if tex_has_alpha {
+                            let ta = (texel >> 24) + ((texel >> 31) & 1);
+                            (op256 * ta) >> 8
+                        } else {
+                            op256
+                        };
+                        (texel & 0x00FF_FFFF, a256)
+                    } else {
+                        (solid_packed, op256)
+                    };
+
+                    if alpha256 > 0 {
+                        let lit = if use_lm || use_gouraud {
+                            let (fr, fg, fb) = if use_lm {
+                                if use_gouraud {
+                                    ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
+                                } else {
+                                    (mr, mg, mb)
+                                }
+                            } else {
+                                (lr, lg, lb)
+                            };
+                            let m = modulate_xrgb8888(base_col, fr, fg, fb);
+                            if use_spec {
+                                let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                add_specular_packed(m, s256, fr, fg, fb)
+                            } else {
+                                m
+                            }
+                        } else if tex.is_some() {
+                            let m = scale_packed(base_col, shade256);
+                            if use_spec {
+                                let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                add_specular_packed(m, s256, shade256, shade256, shade256)
+                            } else {
+                                m
+                            }
+                        } else if use_spec {
+                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                            add_specular_packed(base_col, s256, 256, 256, 256)
+                        } else {
+                            base_col
+                        };
+
+                        if is_additive {
+                            let eff_a = if need_fog && cur_iz < fog.iz_near {
+                                if cur_iz <= fog.iz_far {
+                                    0
+                                } else {
+                                    let t256 =
+                                        (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32).min(256);
+                                    (alpha256 * (256 - t256)) >> 8
+                                }
+                            } else {
+                                alpha256
+                            };
+                            if eff_a > 0 {
+                                *col_cell = add_packed_scaled(*col_cell, lit, eff_a);
+                            }
+                        } else {
+                            let src = if need_fog && cur_iz < fog.iz_near {
+                                if cur_iz <= fog.iz_far {
+                                    fog.packed
+                                } else {
+                                    let t256 =
+                                        (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32).min(256);
+                                    lerp_packed(lit, fog.packed, t256)
+                                }
+                            } else {
+                                lit
+                            };
+                            *col_cell = lerp_packed(*col_cell, src, alpha256);
+                        }
+                    }
+                }
+                cur_iz += tri.diz_dx;
+                u_fp = u_fp.wrapping_add(du_fp);
+                v_fp = v_fp.wrapping_add(dv_fp);
+                if use_spec {
+                    spec_fp = spec_fp.wrapping_add(dspec_fp);
+                }
+            }
+
+            if let Some((iz_n, uz_n, vz_n, z1, u1, v1)) = next_state {
+                iz = iz_n;
+                uz = uz_n;
+                vz = vz_n;
+                z0 = z1;
+                u0 = u1;
+                v0 = v1;
+            }
+            if let Some((lmuz_n, lmvz_n, rgb1)) = next_lm {
+                lmuz = lmuz_n;
+                lmvz = lmvz_n;
+                lm_rgb0 = rgb1;
+            }
+            if let Some(s1) = next_spec {
+                spec0 = s1;
+            }
+            x = end_x;
+        }
+    }
+}
+
 /// Evaluates Blinn-Phong + grazing Fresnel specular intensity in `0.0..=256.0` for one pixel.
 #[inline(always)]
 fn eval_blinn_phong(px: f32, py: f32, nv: [f32; 3], sp: SpecParams) -> f32 {
@@ -2869,6 +3770,15 @@ fn lerp_packed(a: u32, b: u32, t256: u32) -> u32 {
     let rb = (((a & 0x00FF_00FF) * inv + (b & 0x00FF_00FF) * t256) >> 8) & 0x00FF_00FF;
     let g = (((a & 0x0000_FF00) * inv + (b & 0x0000_FF00) * t256) >> 8) & 0x0000_FF00;
     rb | g
+}
+
+/// Saturating additive blend of `src * (alpha256 / 256)` onto `dst` (`0x00RRGGBB`).
+#[inline(always)]
+fn add_packed_scaled(dst: u32, src: u32, alpha256: u32) -> u32 {
+    let r = (((dst >> 16) & 0xFF) + ((((src >> 16) & 0xFF) * alpha256) >> 8)).min(255);
+    let g = (((dst >> 8) & 0xFF) + ((((src >> 8) & 0xFF) * alpha256) >> 8)).min(255);
+    let b = ((dst & 0xFF) + (((src & 0xFF) * alpha256) >> 8)).min(255);
+    (r << 16) | (g << 8) | b
 }
 
 #[inline(always)]
@@ -3372,5 +4282,262 @@ mod tests {
             before_right,
             "drop-off behind edge must not darken"
         );
+    }
+
+    #[test]
+    fn masked_cutout_preserves_background_and_depth_in_transparent_texels() {
+        // 2x2 texture: left column opaque green (alpha 255), right column transparent (alpha 0).
+        let grate_tex = Texture::new_with_alpha(
+            2,
+            2,
+            vec![0xFF00_CC00, 0x0000_0000, 0xFF00_CC00, 0x0000_0000],
+        );
+        let mut grate0 = Tri::new_textured(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0],
+            [255, 255, 255],
+            0,
+            255,
+        );
+        grate0.mat_flags = MaterialFlags(MaterialFlags::MASKED.0 | MaterialFlags::UNLIT.0);
+        let mut grate1 = Tri::new_textured(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            Vec3::new(-2.0, 2.0, -2.0),
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [255, 255, 255],
+            0,
+            255,
+        );
+        grate1.mat_flags = grate0.mat_flags;
+
+        let mut bg0 = Tri::new(
+            Vec3::new(-4.0, -4.0, -5.0),
+            Vec3::new(4.0, -4.0, -5.0),
+            Vec3::new(4.0, 4.0, -5.0),
+            [220, 20, 20],
+        );
+        bg0.mat_flags = MaterialFlags::UNLIT;
+        let mut bg1 = Tri::new(
+            Vec3::new(-4.0, -4.0, -5.0),
+            Vec3::new(4.0, 4.0, -5.0),
+            Vec3::new(-4.0, 4.0, -5.0),
+            [220, 20, 20],
+        );
+        bg1.mat_flags = MaterialFlags::UNLIT;
+
+        let tris = [grate0, grate1, bg0, bg1];
+        let cam = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y_rad: 60.0_f32.to_radians(),
+            near: 0.1,
+        };
+        let mut cfg = test_cfg();
+        cfg.fog_enabled = false;
+
+        let mut fb_st = Framebuffer::new(160, 120);
+        fb_st.num_threads = 1;
+        fb_st.clear([0, 0, 0]);
+        fb_st.draw_triangles(&tris, std::slice::from_ref(&grate_tex), &cam, &cfg);
+
+        let mut fb_mt = Framebuffer::new(160, 120);
+        fb_mt.num_threads = 4;
+        fb_mt.clear([0, 0, 0]);
+        fb_mt.draw_triangles(&tris, std::slice::from_ref(&grate_tex), &cam, &cfg);
+
+        assert_eq!(fb_st.color, fb_mt.color);
+        assert_eq!(fb_st.inv_z, fb_mt.inv_z);
+
+        // Left half of grate hits opaque green (z = 2 -> inv_z = 0.5); right half punches through to red wall (z = 5 -> inv_z = 0.2).
+        let left_px = 60 * 160 + 50;
+        let right_px = 60 * 160 + 110;
+        assert_eq!(fb_st.color[left_px], 0x0000_CC00);
+        assert!((fb_st.inv_z[left_px] - 0.5).abs() < 0.02);
+        assert_eq!(fb_st.color[right_px], 0x00DC_1414);
+        assert!((fb_st.inv_z[right_px] - 0.2).abs() < 0.02);
+    }
+
+    #[test]
+    fn translucent_and_additive_blend_back_to_front_without_writing_depth() {
+        let mut bg = Tri::new(
+            Vec3::new(-4.0, -4.0, -6.0),
+            Vec3::new(4.0, -4.0, -6.0),
+            Vec3::new(0.0, 4.0, -6.0),
+            [200, 0, 0],
+        );
+        bg.mat_flags = MaterialFlags::UNLIT;
+
+        let mut glass = Tri::new(
+            Vec3::new(-3.0, -3.0, -4.0),
+            Vec3::new(3.0, -3.0, -4.0),
+            Vec3::new(0.0, 3.0, -4.0),
+            [0, 0, 200],
+        );
+        glass.mat_flags = MaterialFlags(MaterialFlags::TRANSLUCENT.0 | MaterialFlags::UNLIT.0);
+        glass.opacity = 128;
+
+        let mut beam = Tri::new(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::new(0.0, 2.0, -2.0),
+            [0, 120, 0],
+        );
+        beam.mat_flags = MaterialFlags::ADDITIVE;
+        beam.opacity = 255;
+
+        let tris = [beam, bg, glass];
+        let cam = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y_rad: 60.0_f32.to_radians(),
+            near: 0.1,
+        };
+        let mut cfg = test_cfg();
+        cfg.fog_enabled = false;
+
+        let mut fb_st = Framebuffer::new(160, 120);
+        fb_st.num_threads = 1;
+        fb_st.clear([0, 0, 0]);
+        fb_st.draw_triangles(&tris, &[], &cam, &cfg);
+
+        let mut fb_mt = Framebuffer::new(160, 120);
+        fb_mt.num_threads = 4;
+        fb_mt.clear([0, 0, 0]);
+        fb_mt.draw_triangles(&tris, &[], &cam, &cfg);
+
+        assert_eq!(fb_st.color, fb_mt.color);
+        assert_eq!(fb_st.inv_z, fb_mt.inv_z);
+
+        let c = fb_st.color[60 * 160 + 80];
+        let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+        assert!((90..=110).contains(&r), "expected blended red ~100, got {r}");
+        assert!((110..=130).contains(&g), "expected additive green ~120, got {g}");
+        assert!((90..=110).contains(&b), "expected blended blue ~100, got {b}");
+        // Translucent and additive passes must leave the opaque background depth untouched.
+        assert!((fb_st.inv_z[60 * 160 + 80] - (1.0 / 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn skybox_3d_backdrop_shows_through_sky_portal_and_occludes_behind() {
+        let mut sky_tri = Tri::new(
+            Vec3::new(-4.0, -4.0, -3.0),
+            Vec3::new(4.0, -4.0, -3.0),
+            Vec3::new(0.0, 4.0, -3.0),
+            [20, 120, 240],
+        );
+        sky_tri.mat_flags = MaterialFlags::UNLIT;
+
+        // Sky portal at z = -2 occluding a hidden red wall behind it at z = -5.
+        let world = [
+            Tri::new_textured(
+                Vec3::new(-2.0, -2.0, -2.0),
+                Vec3::new(2.0, -2.0, -2.0),
+                Vec3::new(2.0, 2.0, -2.0),
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0, 0, 0],
+                SKY_TEX,
+                255,
+            ),
+            Tri::new_textured(
+                Vec3::new(-2.0, -2.0, -2.0),
+                Vec3::new(2.0, 2.0, -2.0),
+                Vec3::new(-2.0, 2.0, -2.0),
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0, 0, 0],
+                SKY_TEX,
+                255,
+            ),
+            Tri::new(
+                Vec3::new(-4.0, -4.0, -5.0),
+                Vec3::new(4.0, -4.0, -5.0),
+                Vec3::new(0.0, 4.0, -5.0),
+                [240, 20, 20],
+            ),
+        ];
+        let cam = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y_rad: 60.0_f32.to_radians(),
+            near: 0.1,
+        };
+        let mut cfg = test_cfg();
+        cfg.fog_enabled = false;
+
+        let mut fb = Framebuffer::new(160, 120);
+        fb.clear_deferred([0, 0, 0]);
+        fb.draw_triangles(&[sky_tri], &[], &cam, &cfg);
+        fb.capture_skybox_and_clear_depth();
+        fb.draw_triangles(&world, &[], &cam, &cfg);
+
+        let center = 60 * 160 + 80;
+        assert_eq!(fb.color[center], 0x0014_78F0);
+        assert!((fb.inv_z[center] - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn scroll_uv_shifts_sampled_texels_over_time() {
+        // 2x2 texture: left column red, right column blue.
+        let tex = Texture::new(2, 2, vec![0x00FF_0000, 0x0000_00FF, 0x00FF_0000, 0x0000_00FF]);
+        let mut q0 = Tri::new_textured(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            [0.0, 0.0],
+            [0.4, 0.0],
+            [0.4, 2.0],
+            [255, 255, 255],
+            0,
+            255,
+        );
+        q0.mat_flags = MaterialFlags(MaterialFlags::UNLIT.0 | MaterialFlags::SCROLL_UV.0);
+        q0.scroll_uv = [16, 0]; // 0.5 wraps/sec -> +1 texel at t = 1.0 s.
+        let mut q1 = Tri::new_textured(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            Vec3::new(-2.0, 2.0, -2.0),
+            [0.0, 0.0],
+            [0.4, 2.0],
+            [0.0, 2.0],
+            [255, 255, 255],
+            0,
+            255,
+        );
+        q1.mat_flags = q0.mat_flags;
+        q1.scroll_uv = q0.scroll_uv;
+
+        let cam = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y_rad: 60.0_f32.to_radians(),
+            near: 0.1,
+        };
+        let mut cfg = test_cfg();
+        cfg.fog_enabled = false;
+
+        let mut fb = Framebuffer::new(120, 80);
+        fb.set_time(0.0);
+        fb.clear([0, 0, 0]);
+        fb.draw_triangles(&[q0, q1], std::slice::from_ref(&tex), &cam, &cfg);
+        assert_eq!(fb.color[40 * 120 + 60], 0x00FF_0000);
+
+        fb.set_time(1.0);
+        fb.clear([0, 0, 0]);
+        fb.draw_triangles(&[q0, q1], std::slice::from_ref(&tex), &cam, &cfg);
+        assert_eq!(fb.color[40 * 120 + 60], 0x0000_00FF);
     }
 }

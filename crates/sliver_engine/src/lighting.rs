@@ -3,7 +3,7 @@
 use crate::entity::{EntityWorld, SHADOW_MARGIN, shadow_basis};
 use crate::raster::ShadowDecal;
 use crate::raycast;
-use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Texture, Tri};
 use crate::wad::WadLightHint;
 use sliver_baker::direct::{
     BakeConfig, BakedVertex, StaticLight, SunLight, VertexInput, bake_graph_static_with_sky,
@@ -22,6 +22,7 @@ use sliver_baker::subdivide::{SubdivConfig, SubdivTriangle, SubdivVertex, subdiv
 use sliver_baker::weights::VertexBinding;
 use sliver_math::Vec3;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SOFT_THRESHOLD: f32 = 0.85;
 const CONTACT_ALPHA: f32 = 0.45;
@@ -196,7 +197,9 @@ impl SceneLighting {
                 ],
                 normal: [n.x, n.y, n.z],
                 ambient_floor: floor,
-                skip: tri.tex_id == SKY_TEX,
+                skip: tri.tex_id == SKY_TEX
+                    || tri.mat_flags.contains(MaterialFlags::UNLIT)
+                    || tri.mat_flags.contains(MaterialFlags::ADDITIVE),
             });
         }
         let atlas = bake_lightmap_atlas(
@@ -374,6 +377,58 @@ impl SceneLighting {
 
         if let Some(lm) = self.lightmap.as_mut() {
             let (lm_w, lm_h) = (lm.width, lm.height);
+            let is_append_only = self.point_lights.len() > self.cached_points.len()
+                && self
+                    .point_lights
+                    .iter()
+                    .zip(&self.cached_points)
+                    .all(|(pl, c)| PointLightSig::from_light(pl) == c.sig);
+
+            if is_append_only {
+                if self.lm_point_accum.is_empty() {
+                    let len = self.static_luxels.len();
+                    self.lm_point_accum.resize(len, [0.0; 3]);
+                    self.lm_point_flags.resize(len, 0);
+                }
+                let start_idx = self.cached_points.len();
+                for pl in &self.point_lights[start_idx..] {
+                    let sig = PointLightSig::from_light(pl);
+                    let lm_deltas = if pl.range > 0.0 && pl.intensity > 1e-4 {
+                        world_bvh.query_sphere(pl.pos, pl.range + 0.5, &mut self.scratch_cands);
+                        bake_point_light_lm_deltas(
+                            pl,
+                            render_tris,
+                            &self.scratch_cands,
+                            &self.bvh,
+                            lm_w,
+                            lm_h,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    for &(idx_u32, rgb) in &lm_deltas {
+                        let i = idx_u32 as usize;
+                        self.lm_point_accum[i][0] += rgb[0];
+                        self.lm_point_accum[i][1] += rgb[1];
+                        self.lm_point_accum[i][2] += rgb[2];
+                        if self.lm_point_flags[i] == 0 {
+                            self.lm_point_flags[i] = 1;
+                            self.lm_point_dirty.push(idx_u32);
+                        }
+                        lm.luxels[i] = add_linear_to_packed_luxel(
+                            self.static_luxels[i],
+                            self.lm_point_accum[i],
+                        );
+                    }
+                    self.cached_points.push(CachedPointLight {
+                        sig,
+                        tri_deltas: Vec::new(),
+                        lm_deltas,
+                    });
+                }
+                return;
+            }
+
             for &idx in &self.lm_point_dirty {
                 let i = idx as usize;
                 lm.luxels[i] = self.static_luxels[i];
@@ -1424,6 +1479,52 @@ fn build_point_light_samples(pos: Vec3, bvh: &Bvh) -> ([[f32; 3]; 5], usize) {
     (out, count)
 }
 
+#[derive(Default)]
+struct PointLmScratch {
+    /// 0 = skipped/unreachable, 1 = occluded at center, 2 = lit at center.
+    vis: Vec<u8>,
+    strength: Vec<f32>,
+}
+
+/// Returns `(dist_sq_to_tri, min_edge_dist_sq)` in 2D chart space (`dist_sq == 0.0` when inside).
+#[inline]
+fn tri_uv2d_dist(p: [f32; 2], tri: [[f32; 2]; 3]) -> (f32, f32) {
+    let [a, b, c] = tri;
+    let v0 = [b[0] - a[0], b[1] - a[1]];
+    let v1 = [c[0] - a[0], c[1] - a[1]];
+    let v2 = [p[0] - a[0], p[1] - a[1]];
+    let denom = v0[0] * v1[1] - v1[0] * v0[1];
+    let inside = if denom.abs() > 1e-10 {
+        let inv = 1.0 / denom;
+        let w1 = (v2[0] * v1[1] - v1[0] * v2[1]) * inv;
+        let w2 = (v0[0] * v2[1] - v2[0] * v0[1]) * inv;
+        let w0 = 1.0 - w1 - w2;
+        w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+    } else {
+        false
+    };
+
+    let mut min_edge_d2 = f32::INFINITY;
+    for (p0, p1) in [(a, b), (b, c), (c, a)] {
+        let ex = p1[0] - p0[0];
+        let ey = p1[1] - p0[1];
+        let len2 = ex * ex + ey * ey;
+        let t = if len2 > 1e-10 {
+            (((p[0] - p0[0]) * ex + (p[1] - p0[1]) * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = p[0] - (p0[0] + ex * t);
+        let dy = p[1] - (p0[1] + ey * t);
+        min_edge_d2 = min_edge_d2.min(dx * dx + dy * dy);
+    }
+    if inside {
+        (0.0, min_edge_d2)
+    } else {
+        (min_edge_d2, min_edge_d2)
+    }
+}
+
 fn bake_point_light_lm_deltas(
     pl: &DynamicPointLight,
     render_tris: &[Tri],
@@ -1441,15 +1542,52 @@ fn bake_point_light_lm_deltas(
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    if num_threads <= 1 || cands.len() < 32 {
-        return bake_point_light_lm_chunk(pl, render_tris, cands, bvh, sample_slice, lm_w, lm_h);
+    if num_threads <= 1 || cands.len() < 16 {
+        let mut scratch = PointLmScratch::default();
+        let mut out = Vec::new();
+        for &idx_u32 in cands {
+            bake_point_light_lm_tri(
+                pl,
+                &render_tris[idx_u32 as usize],
+                bvh,
+                sample_slice,
+                lm_w,
+                lm_h,
+                &mut scratch,
+                &mut out,
+            );
+        }
+        return out;
     }
-    let chunk_len = cands.len().div_ceil(num_threads);
+
+    let next_idx = AtomicUsize::new(0);
+    let next_ref = &next_idx;
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_threads);
-        for chunk in cands.chunks(chunk_len) {
+        for _ in 0..num_threads {
             handles.push(s.spawn(move || {
-                bake_point_light_lm_chunk(pl, render_tris, chunk, bvh, sample_slice, lm_w, lm_h)
+                let mut scratch = PointLmScratch::default();
+                let mut local_out = Vec::new();
+                loop {
+                    let start = next_ref.fetch_add(4, Ordering::Relaxed);
+                    if start >= cands.len() {
+                        break;
+                    }
+                    let end = (start + 4).min(cands.len());
+                    for &idx_u32 in &cands[start..end] {
+                        bake_point_light_lm_tri(
+                            pl,
+                            &render_tris[idx_u32 as usize],
+                            bvh,
+                            sample_slice,
+                            lm_w,
+                            lm_h,
+                            &mut scratch,
+                            &mut local_out,
+                        );
+                    }
+                }
+                local_out
             }));
         }
         let mut out = Vec::new();
@@ -1460,57 +1598,80 @@ fn bake_point_light_lm_deltas(
     })
 }
 
-fn bake_point_light_lm_chunk(
+#[allow(clippy::too_many_arguments)]
+fn bake_point_light_lm_tri(
     pl: &DynamicPointLight,
-    render_tris: &[Tri],
-    cands: &[u32],
+    tri: &Tri,
     bvh: &Bvh,
     samples: &[[f32; 3]],
     lm_w: usize,
     lm_h: usize,
-) -> Vec<(u32, [f32; 3])> {
+    scratch: &mut PointLmScratch,
+    lm_deltas: &mut Vec<(u32, [f32; 3])>,
+) {
     const RGSS_OFFSETS: [(f32, f32); 4] = [
         (-0.375, -0.125),
         (0.125, -0.375),
         (0.375, 0.125),
         (-0.125, 0.375),
     ];
+    if tri.tex_id == SKY_TEX || tri.lm_uv[0][0] < 0.0 {
+        return;
+    }
+    let n = tri.normal();
+    let plane_dist = n.dot(pl.pos - tri.p0);
+    if plane_dist <= 0.0 || plane_dist >= pl.range {
+        return;
+    }
+    let Some(chart) = reconstruct_tri_chart(tri, n, lm_w, lm_h) else {
+        return;
+    };
+    let cw = chart.lx1 - chart.lx0 + 1;
+    let ch = chart.ly1 - chart.ly0 + 1;
+    let total = cw * ch;
+    scratch.vis.clear();
+    scratch.vis.resize(total, 0);
+    scratch.strength.clear();
+    scratch.strength.resize(total, 0.0);
+
+    let nv = [n.x, n.y, n.z];
     let pl_range_sq = pl.range * pl.range;
-    let mut lm_deltas = Vec::new();
+    let max_extrap = chart.step_u.max(chart.step_v).max(0.25) * 1.55;
+    let max_extrap_sq = max_extrap * max_extrap;
+    let raw_range = pl.range + max_extrap;
+    let raw_range_sq = raw_range * raw_range;
+    let mut any_lit = false;
+    let mut any_blocked = false;
 
-    for &idx_u32 in cands {
-        let tri = &render_tris[idx_u32 as usize];
-        if tri.tex_id == SKY_TEX || tri.lm_uv[0][0] < 0.0 {
-            continue;
-        }
-        let n = tri.normal();
-        let plane_dist = n.dot(pl.pos - tri.p0);
-        if plane_dist <= 0.0 || plane_dist >= pl.range {
-            continue;
-        }
-        let Some(chart) = reconstruct_tri_chart(tri, n, lm_w, lm_h) else {
-            continue;
-        };
-        let nv = [n.x, n.y, n.z];
-        let max_extrap = chart.step_u.max(chart.step_v).max(0.25) * 1.5;
-        let raw_range = pl.range + max_extrap;
-        let raw_range_sq = raw_range * raw_range;
-
-        for ly in chart.ly0..=chart.ly1 {
-            let v = chart.v_at_ly0 + (ly - chart.ly0) as f32 * chart.step_v;
-            let row_off = ly * lm_w;
-            for lx in chart.lx0..=chart.lx1 {
-                let u = chart.u_at_lx0 + (lx - chart.lx0) as f32 * chart.step_u;
-                let rx =
-                    pl.pos.x - (chart.t_axis[0] * u + chart.b_axis[0] * v + nv[0] * chart.plane_d);
-                let ry =
-                    pl.pos.y - (chart.t_axis[1] * u + chart.b_axis[1] * v + nv[1] * chart.plane_d);
-                let rz =
-                    pl.pos.z - (chart.t_axis[2] * u + chart.b_axis[2] * v + nv[2] * chart.plane_d);
-                if rx * rx + ry * ry + rz * rz >= raw_range_sq {
+    // Pass 1: 2D triangle-reachability cull + single center LOS ray per active luxel.
+    for dy in 0..ch {
+        let v = chart.v_at_ly0 + dy as f32 * chart.step_v;
+        let row = dy * cw;
+        for dx in 0..cw {
+            let u = chart.u_at_lx0 + dx as f32 * chart.step_u;
+            let (dist_sq, min_edge_d2) = tri_uv2d_dist([u, v], chart.tri_uv2d);
+            if dist_sq > max_extrap_sq {
+                continue;
+            }
+            let planar_p = [
+                chart.t_axis[0] * u + chart.b_axis[0] * v + nv[0] * chart.plane_d,
+                chart.t_axis[1] * u + chart.b_axis[1] * v + nv[1] * chart.plane_d,
+                chart.t_axis[2] * u + chart.b_axis[2] * v + nv[2] * chart.plane_d,
+            ];
+            let rx = pl.pos.x - planar_p[0];
+            let ry = pl.pos.y - planar_p[1];
+            let rz = pl.pos.z - planar_p[2];
+            let r2 = rx * rx + ry * ry + rz * rz;
+            if r2 >= raw_range_sq {
+                continue;
+            }
+            let sample_p = if dist_sq == 0.0 && min_edge_d2 >= 0.0036 {
+                if r2 >= pl_range_sq {
                     continue;
                 }
-                let sample_p = resolve_chart_sample_pos(
+                planar_p
+            } else {
+                resolve_chart_sample_pos(
                     chart.tri_p,
                     nv,
                     chart.t_axis,
@@ -1522,48 +1683,105 @@ fn bake_point_light_lm_chunk(
                     v,
                     max_extrap,
                     bvh,
-                );
-                let dx = pl.pos.x - sample_p[0];
-                let dy = pl.pos.y - sample_p[1];
-                let dz = pl.pos.z - sample_p[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 >= pl_range_sq {
-                    continue;
-                }
-                let (ndl, d) = if d2 > 1e-8 {
-                    let d = d2.sqrt();
-                    ((nv[0] * dx + nv[1] * dy + nv[2] * dz) / d, d)
-                } else {
-                    (1.0, 0.0)
-                };
-                if ndl <= 0.0 {
-                    continue;
-                }
-                let lin = (1.0 - d / pl.range).clamp(0.0, 1.0);
-                let strength = pl.intensity * (lin * lin) * ndl;
-                if strength <= 1e-3 {
-                    continue;
-                }
-                let vis = if strength < 0.025 {
-                    let ray_orig = [
-                        sample_p[0] + nv[0] * 0.02,
-                        sample_p[1] + nv[1] * 0.02,
-                        sample_p[2] + nv[2] * 0.02,
-                    ];
-                    if bvh.has_line_of_sight(ray_orig, samples[0]) {
-                        1.0
-                    } else {
-                        0.0
+                )
+            };
+            let sx = pl.pos.x - sample_p[0];
+            let sy = pl.pos.y - sample_p[1];
+            let sz = pl.pos.z - sample_p[2];
+            let d2 = sx * sx + sy * sy + sz * sz;
+            if d2 >= pl_range_sq {
+                continue;
+            }
+            let (ndl, d) = if d2 > 1e-8 {
+                let d = d2.sqrt();
+                ((nv[0] * sx + nv[1] * sy + nv[2] * sz) / d, d)
+            } else {
+                (1.0, 0.0)
+            };
+            if ndl <= 0.0 {
+                continue;
+            }
+            let lin = (1.0 - d / pl.range).clamp(0.0, 1.0);
+            let strength = pl.intensity * (lin * lin) * ndl;
+            if strength <= 1e-3 {
+                continue;
+            }
+            let ray_orig = [
+                sample_p[0] + nv[0] * 0.02,
+                sample_p[1] + nv[1] * 0.02,
+                sample_p[2] + nv[2] * 0.02,
+            ];
+            let cell = row + dx;
+            scratch.strength[cell] = strength;
+            if bvh.has_line_of_sight(ray_orig, samples[0]) {
+                scratch.vis[cell] = 2;
+                any_lit = true;
+            } else {
+                scratch.vis[cell] = 1;
+                any_blocked = true;
+            }
+        }
+    }
+
+    if !any_lit {
+        return;
+    }
+
+    let radial = if samples.len() > 1 {
+        &samples[1..]
+    } else {
+        samples
+    };
+    let has_shadow_edge = any_blocked;
+
+    // Pass 2: emit uniform luxels directly; refine with 2x2 RGSS only on shadow boundaries.
+    for dy in 0..ch {
+        let v = chart.v_at_ly0 + dy as f32 * chart.step_v;
+        let row = dy * cw;
+        let lm_row = (chart.ly0 + dy) * lm_w;
+        let ny0 = dy.saturating_sub(1);
+        let ny1 = (dy + 1).min(ch - 1);
+
+        for dx in 0..cw {
+            let cell = row + dx;
+            let cv = scratch.vis[cell];
+            if cv == 0 {
+                continue;
+            }
+            let strength = scratch.strength[cell];
+            let mut is_edge = false;
+            if has_shadow_edge && strength >= 0.03 {
+                let opp = 3 - cv;
+                let nx0 = dx.saturating_sub(1);
+                let nx1 = (dx + 1).min(cw - 1);
+                'nb: for ny in ny0..=ny1 {
+                    let nrow = ny * cw;
+                    for nx in nx0..=nx1 {
+                        if scratch.vis[nrow + nx] == opp {
+                            is_edge = true;
+                            break 'nb;
+                        }
                     }
-                } else {
-                    let radial = if samples.len() > 1 {
-                        &samples[1..]
+                }
+            }
+
+            let vis = if !is_edge {
+                if cv == 2 { 1.0 } else { 0.0 }
+            } else {
+                let u = chart.u_at_lx0 + dx as f32 * chart.step_u;
+                let mut hits = u32::from(cv == 2);
+                for (k, &(ou, ov)) in RGSS_OFFSETS.iter().enumerate() {
+                    let su = u + ou * chart.step_u;
+                    let sv = v + ov * chart.step_v;
+                    let (sd2, s_edge_d2) = tri_uv2d_dist([su, sv], chart.tri_uv2d);
+                    let sub_p = if sd2 == 0.0 && s_edge_d2 >= 0.0036 {
+                        [
+                            chart.t_axis[0] * su + chart.b_axis[0] * sv + nv[0] * chart.plane_d,
+                            chart.t_axis[1] * su + chart.b_axis[1] * sv + nv[1] * chart.plane_d,
+                            chart.t_axis[2] * su + chart.b_axis[2] * sv + nv[2] * chart.plane_d,
+                        ]
                     } else {
-                        samples
-                    };
-                    let mut hits = 0u32;
-                    for (k, &(ou, ov)) in RGSS_OFFSETS.iter().enumerate() {
-                        let sub_p = resolve_chart_sample_pos(
+                        resolve_chart_sample_pos(
                             chart.tri_p,
                             nv,
                             chart.t_axis,
@@ -1571,33 +1789,33 @@ fn bake_point_light_lm_chunk(
                             chart.tri_uv2d,
                             chart.centroid,
                             chart.plane_d,
-                            u + ou * chart.step_u,
-                            v + ov * chart.step_v,
+                            su,
+                            sv,
                             max_extrap,
                             bvh,
-                        );
-                        let ray_orig = [
-                            sub_p[0] + nv[0] * 0.02,
-                            sub_p[1] + nv[1] * 0.02,
-                            sub_p[2] + nv[2] * 0.02,
-                        ];
-                        if bvh.has_line_of_sight(ray_orig, radial[k % radial.len()]) {
-                            hits += 1;
-                        }
+                        )
+                    };
+                    let ray_orig = [
+                        sub_p[0] + nv[0] * 0.02,
+                        sub_p[1] + nv[1] * 0.02,
+                        sub_p[2] + nv[2] * 0.02,
+                    ];
+                    if bvh.has_line_of_sight(ray_orig, radial[k % radial.len()]) {
+                        hits += 1;
                     }
-                    (hits as f32) * 0.25
-                };
-                if vis > 0.0 {
-                    let s = strength * vis;
-                    lm_deltas.push((
-                        (row_off + lx) as u32,
-                        [pl.color[0] * s, pl.color[1] * s, pl.color[2] * s],
-                    ));
                 }
+                (hits as f32) * 0.2
+            };
+
+            if vis > 0.0 {
+                let s = strength * vis;
+                lm_deltas.push((
+                    (lm_row + chart.lx0 + dx) as u32,
+                    [pl.color[0] * s, pl.color[1] * s, pl.color[2] * s],
+                ));
             }
         }
     }
-    lm_deltas
 }
 
 #[inline]
@@ -1813,7 +2031,7 @@ fn subdivide_world_tris(tris: &[Tri], max_edge_len: f32, max_passes: usize) -> V
             ],
         };
         for sub in subdivide_mesh(std::slice::from_ref(&st), cfg) {
-            out.push(Tri::new_textured(
+            let mut child = Tri::new_textured(
                 Vec3::new(sub.v[0].pos[0], sub.v[0].pos[1], sub.v[0].pos[2]),
                 Vec3::new(sub.v[1].pos[0], sub.v[1].pos[1], sub.v[1].pos[2]),
                 Vec3::new(sub.v[2].pos[0], sub.v[2].pos[1], sub.v[2].pos[2]),
@@ -1823,7 +2041,11 @@ fn subdivide_world_tris(tris: &[Tri], max_edge_len: f32, max_passes: usize) -> V
                 tri.color,
                 tri.tex_id,
                 tri.light,
-            ));
+            );
+            child.mat_flags = tri.mat_flags;
+            child.opacity = tri.opacity;
+            child.scroll_uv = tri.scroll_uv;
+            out.push(child);
         }
     }
     out
@@ -1832,7 +2054,10 @@ fn subdivide_world_tris(tris: &[Tri], max_edge_len: f32, max_passes: usize) -> V
 fn build_bvh_from_tris(tris: &[Tri]) -> Bvh {
     let mut bvh_tris = Vec::with_capacity(tris.len());
     for t in tris {
-        if t.tex_id == SKY_TEX {
+        if t.tex_id == SKY_TEX
+            || t.mat_flags.contains(MaterialFlags::TRANSLUCENT)
+            || t.mat_flags.contains(MaterialFlags::ADDITIVE)
+        {
             continue;
         }
         let area2 = (t.p1 - t.p0).cross(t.p2 - t.p0).len();
@@ -2146,6 +2371,7 @@ mod tests {
             hint = Some(tracked);
         }
     }
+
     #[test]
     fn multiple_dynamic_point_lights_accumulate_and_restore_cleanly() {
         let raw = build_demo_room();

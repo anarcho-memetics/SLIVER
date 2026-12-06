@@ -13,6 +13,8 @@ pub struct PvsTriInput {
     pub p: [[f32; 3]; 3],
     pub normal: [f32; 3],
     pub is_sky: bool,
+    /// False for masked/translucent/additive surfaces so rays pass through without culling behind them.
+    pub is_occluder: bool,
 }
 
 /// Parameters controlling cell resolution and visibility sampling density.
@@ -618,9 +620,7 @@ fn bake_single_cell(
             let rad = (1.0 - y * y).max(0.0).sqrt();
             let theta = GOLDEN_ANGLE * r as f32 + phase;
             let dir = [rad * theta.cos(), y, rad * theta.sin()];
-            if let Some((_, hit_tri)) = bvh.closest_hit_front(vp, dir, 1e-4, 1e6) {
-                set_bit(row, hit_tri as usize);
-            }
+            bvh.trace_visibility_ray(vp, dir, 1e-4, 1e6, row);
         }
     }
 
@@ -859,6 +859,7 @@ struct BvhTri {
     bmax: [f32; 3],
     centroid: [f32; 3],
     tri_idx: u32,
+    is_occluder: bool,
 }
 
 struct BvhNode {
@@ -904,6 +905,7 @@ impl PvsBvh {
                         (bmin[2] + bmax[2]) * 0.5,
                     ],
                     tri_idx: i as u32,
+                    is_occluder: t.is_occluder,
                 }
             })
             .collect();
@@ -1041,7 +1043,9 @@ impl PvsBvh {
                 let start = node.first_or_left as usize;
                 let end = start + node.count as usize;
                 for t in &self.tris[start..end] {
-                    if let Some(hit_t) = ray_tri_front(orig, dir, t, t_min, best_t) {
+                    if t.is_occluder
+                        && let Some(hit_t) = ray_tri_front(orig, dir, t, t_min, best_t)
+                    {
                         best_t = hit_t;
                         best_tri = t.tri_idx;
                     }
@@ -1097,6 +1101,112 @@ impl PvsBvh {
         }
     }
 
+    /// Traces a visibility ray: stops at the closest solid occluder and also marks any
+    /// non-occluder (masked/translucent/additive) triangles intersected in front of it.
+    #[inline]
+    fn trace_visibility_ray(
+        &self,
+        orig: [f32; 3],
+        dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+        row: &mut [u64],
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv_dir = safe_inv_dir(dir);
+        let mut best_t = t_max;
+        let mut best_tri = u32::MAX;
+        let mut passthrough = [(0.0f32, 0u32); 16];
+        let mut pt_count = 0usize;
+        let mut stack = [0usize; 64];
+        let mut sp = 0usize;
+        if ray_aabb_hit(
+            orig,
+            inv_dir,
+            self.nodes[0].bmin,
+            self.nodes[0].bmax,
+            t_min,
+            best_t,
+        )
+        .is_none()
+        {
+            return;
+        }
+        stack[sp] = 0;
+        sp += 1;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if node.count > 0 {
+                let start = node.first_or_left as usize;
+                let end = start + node.count as usize;
+                for t in &self.tris[start..end] {
+                    if let Some(hit_t) = ray_tri_front(orig, dir, t, t_min, best_t) {
+                        if t.is_occluder {
+                            best_t = hit_t;
+                            best_tri = t.tri_idx;
+                        } else if pt_count < passthrough.len() {
+                            passthrough[pt_count] = (hit_t, t.tri_idx);
+                            pt_count += 1;
+                        }
+                    }
+                }
+            } else {
+                let left = node.first_or_left as usize;
+                let right = left + 1;
+                let hl = ray_aabb_hit(
+                    orig,
+                    inv_dir,
+                    self.nodes[left].bmin,
+                    self.nodes[left].bmax,
+                    t_min,
+                    best_t,
+                );
+                let hr = ray_aabb_hit(
+                    orig,
+                    inv_dir,
+                    self.nodes[right].bmin,
+                    self.nodes[right].bmax,
+                    t_min,
+                    best_t,
+                );
+                match (hl, hr) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[sp] = right;
+                            stack[sp + 1] = left;
+                        } else {
+                            stack[sp] = left;
+                            stack[sp + 1] = right;
+                        }
+                        sp += 2;
+                    }
+                    (Some(_), None) => {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    (None, Some(_)) => {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        if best_tri != u32::MAX {
+            set_bit(row, best_tri as usize);
+        }
+        for &(ht, tidx) in &passthrough[..pt_count] {
+            if ht <= best_t {
+                set_bit(row, tidx as usize);
+            }
+        }
+    }
+
     #[inline]
     fn any_hit_front(&self, orig: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
         if self.nodes.is_empty() {
@@ -1127,7 +1237,9 @@ impl PvsBvh {
                 let start = node.first_or_left as usize;
                 let end = start + node.count as usize;
                 for t in &self.tris[start..end] {
-                    if ray_tri_front(orig, dir, t, t_min, t_max).is_some() {
+                    if t.is_occluder
+                        && ray_tri_front(orig, dir, t, t_min, t_max).is_some()
+                    {
                         return true;
                     }
                 }
@@ -1261,11 +1373,13 @@ mod tests {
             p: [a, b, c],
             normal,
             is_sky: false,
+            is_occluder: true,
         });
         out.push(PvsTriInput {
             p: [a, c, d],
             normal,
             is_sky: false,
+            is_occluder: true,
         });
     }
 
@@ -1434,28 +1548,33 @@ mod tests {
                 p: [[0.0, 0.0, -5.0], [4.0, 0.0, -5.0], [4.0, 4.0, -5.0]],
                 normal: [0.0, 0.0, 1.0],
                 is_sky: false,
+                is_occluder: true,
             },
             PvsTriInput {
                 p: [[0.0, 0.0, -5.0], [4.0, 4.0, -5.0], [0.0, 4.0, -5.0]],
                 normal: [0.0, 0.0, 1.0],
                 is_sky: false,
+                is_occluder: true,
             },
             // Perpendicular wall sharing vertex (0, 0, -5) (normal +X)
             PvsTriInput {
                 p: [[0.0, 0.0, -5.0], [0.0, 4.0, -5.0], [0.0, 4.0, 0.0]],
                 normal: [1.0, 0.0, 0.0],
                 is_sky: false,
+                is_occluder: true,
             },
             // Two sky triangles
             PvsTriInput {
                 p: [[0.0, 6.0, -5.0], [4.0, 6.0, -5.0], [4.0, 6.0, 0.0]],
                 normal: [0.0, -1.0, 0.0],
                 is_sky: true,
+                is_occluder: true,
             },
             PvsTriInput {
                 p: [[10.0, 6.0, -5.0], [14.0, 6.0, -5.0], [14.0, 6.0, 0.0]],
                 normal: [0.0, -1.0, 0.0],
                 is_sky: true,
+                is_occluder: true,
             },
         ];
 

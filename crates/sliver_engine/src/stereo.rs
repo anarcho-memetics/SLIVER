@@ -1,5 +1,5 @@
 use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
-use crate::scene::{Texture, Tri};
+use crate::scene::{Skybox3D, Texture, Tri};
 use sliver_baker::lightmap::LightmapAtlas;
 use sliver_baker::pvs::PvsData;
 use sliver_math::Bvh;
@@ -62,9 +62,11 @@ pub struct StereoScene<'a> {
     pub extra_tris: &'a [Tri],
     pub shadow_decals: &'a [ShadowDecal],
     pub textures: &'a [Texture],
+    pub skybox: Option<&'a Skybox3D>,
     pub lightmap: Option<&'a LightmapAtlas>,
     pub pvs: Option<&'a PvsData>,
     pub flashlight: Option<FlashlightSpec>,
+    pub time_sec: f32,
     pub cam: &'a Camera,
     pub cfg: &'a RenderConfig,
 }
@@ -149,8 +151,28 @@ impl StereoRenderer {
                 near: scene.cam.near,
             };
 
-            eye_fb.set_flashlight(scene.flashlight);
+            eye_fb.set_time(scene.time_sec);
             eye_fb.clear_deferred(scene.cfg.fog_color);
+            if !scene.cfg.debug_slivers
+                && let Some(sky) = scene.skybox
+            {
+                let sky_cam = Camera {
+                    pos: sky.origin + eye_cam.pos * sky.parallax,
+                    yaw: eye_cam.yaw + sky.yaw_speed * scene.time_sec,
+                    pitch: eye_cam.pitch,
+                    fov_y_rad: eye_cam.fov_y_rad,
+                    near: 0.05,
+                };
+                let mut sky_cfg = *scene.cfg;
+                sky_cfg.vertex_lighting = false;
+                sky_cfg.fog_enabled = false;
+                sky_cfg.specular_enabled = false;
+                sky_cfg.sky_tex_id = None;
+                eye_fb.set_flashlight(None);
+                eye_fb.draw_triangles(&sky.tris, &sky.textures, &sky_cam, &sky_cfg);
+                eye_fb.capture_skybox_and_clear_depth();
+            }
+            eye_fb.set_flashlight(scene.flashlight);
             total_drawn += eye_fb.draw_triangles_bvh_lightmapped_pvs(
                 scene.world_tris,
                 scene.world_bvh,
@@ -361,8 +383,10 @@ mod tests {
                 extra_tris: &[],
                 shadow_decals: &[],
                 textures: &[],
+                skybox: None,
                 lightmap: None,
                 flashlight: None,
+                time_sec: 0.0,
                 cam: &cam,
                 cfg: &cfg,
                 pvs: None,
@@ -405,8 +429,10 @@ mod tests {
                 extra_tris: &[],
                 shadow_decals: &[],
                 textures: &[],
+                skybox: None,
                 lightmap: None,
                 flashlight: None,
+                time_sec: 0.0,
                 cam: &cam,
                 cfg: &cfg,
                 pvs: None,

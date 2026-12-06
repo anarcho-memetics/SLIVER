@@ -6,7 +6,7 @@ use std::env;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -14,8 +14,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const W: usize = 960;
-const H: usize = 540;
+const W: usize = 1024;
+const H: usize = 768;
 const MOUSE_SENS: f32 = 0.0035;
 
 struct DisplayState {
@@ -39,13 +39,16 @@ struct App {
     pending_pitch: f32,
     pending_jump: bool,
     last: Instant,
+    fps_cap: Option<u32>,
+    next_frame: Instant,
     fps_timer: f32,
     fps_frames: u32,
     render_ms_acc: f32,
 }
 
 impl App {
-    fn new(engine: Engine, scale_2x: bool) -> Self {
+    fn new(engine: Engine, scale_2x: bool, fps_cap: Option<u32>) -> Self {
+        let now = Instant::now();
         Self {
             engine,
             scale_2x,
@@ -57,7 +60,9 @@ impl App {
             pending_yaw: 0.0,
             pending_pitch: 0.0,
             pending_jump: false,
-            last: Instant::now(),
+            last: now,
+            fps_cap,
+            next_frame: now,
             fps_timer: 0.0,
             fps_frames: 0,
             render_ms_acc: 0.0,
@@ -139,6 +144,18 @@ impl App {
             KeyCode::F9 => {
                 let on = self.engine.toggle_perf();
                 println!("Perf monitor: {}", if on { "ON" } else { "OFF" });
+            }
+            KeyCode::KeyV => {
+                self.fps_cap = match self.fps_cap {
+                    Some(60) => Some(120),
+                    Some(_) => None,
+                    None => Some(60),
+                };
+                self.next_frame = Instant::now();
+                match self.fps_cap {
+                    Some(cap) => println!("FPS cap: {cap}"),
+                    None => println!("FPS cap: UNCAPPED"),
+                }
             }
             KeyCode::F11 => {
                 self.scale_2x = !self.scale_2x;
@@ -313,6 +330,7 @@ impl ApplicationHandler for App {
             surf_h,
         });
         self.last = Instant::now();
+        self.next_frame = self.last;
     }
 
     fn window_event(
@@ -375,8 +393,22 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(display) = &self.display {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(display) = &self.display else {
+            return;
+        };
+        if let Some(cap) = self.fps_cap {
+            let frame_dur = Duration::from_secs_f64(1.0 / f64::from(cap));
+            let now = Instant::now();
+            if now >= self.next_frame {
+                self.next_frame = (self.next_frame + frame_dur).max(now);
+                display.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
             display.window.request_redraw();
         }
     }
@@ -429,12 +461,22 @@ fn blit_framebuffer(
 fn main() {
     let mut scale_2x = false;
     let mut start_sbs = false;
+    let mut fps_cap: Option<u32> = Some(60);
     let mut pos_args = Vec::new();
-    for arg in env::args().skip(1) {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--2x" {
             scale_2x = true;
         } else if arg == "--sbs" {
             start_sbs = true;
+        } else if arg == "--uncapped" {
+            fps_cap = None;
+        } else if arg == "--fps" {
+            if let Some(val) = args.next()
+                && let Ok(n) = val.parse::<u32>()
+            {
+                fps_cap = if n == 0 { None } else { Some(n.clamp(15, 500)) };
+            }
         } else {
             pos_args.push(arg);
         }
@@ -481,9 +523,11 @@ fn main() {
         Some(ref p) => match World::from_obj_file(Path::new(p)) {
             Ok(w) => {
                 let raw_tris = w.tris.len();
+                let tex_count = w.textures.len();
+                let light_count = w.light_hints.len();
                 let eng = Engine::new(W, H, w);
                 println!(
-                    "Loaded {p}: {raw_tris} triangles in {:.1} ms",
+                    "Baked {p}: {raw_tris} tris, {tex_count} textures, {light_count} lights in {:.1} ms",
                     t_start.elapsed().as_secs_f32() * 1000.0
                 );
                 eng
@@ -506,11 +550,10 @@ fn main() {
     engine.stereo.enabled = start_sbs;
 
     println!(
-        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | Esc quit"
+        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | Esc quit"
     );
 
     let event_loop = EventLoop::new().expect("Failed to create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(engine, scale_2x);
+    let mut app = App::new(engine, scale_2x, fps_cap);
     event_loop.run_app(&mut app).expect("Event loop error");
 }
