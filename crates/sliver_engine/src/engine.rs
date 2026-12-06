@@ -1,10 +1,13 @@
 use crate::controller::{WalkConfig, Walker};
 use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWorld, Transform};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
+use crate::obj;
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
 use crate::raycast;
-use crate::scene::{Texture, Tri, build_demo_room, build_playground, load_obj, tag_slivers};
+use crate::scene::{
+    Material, Skybox3D, Texture, Tri, build_demo_room, build_playground, tag_slivers,
+};
 use crate::slvg::{BakedScene, load_slvg, load_slvg_file};
 use crate::stereo::{StereoConfig, StereoRenderer, StereoScene};
 use crate::view_bob::{JumpFeedback, ViewBob};
@@ -23,7 +26,9 @@ pub struct World {
     pub name: String,
     pub tris: Vec<Tri>,
     pub textures: Vec<Texture>,
+    pub materials: Vec<Material>,
     pub sky_tex_id: Option<u16>,
+    pub skybox: Option<Skybox3D>,
     pub is_external_map: bool,
     pub body_start: Vec3,
     pub start_yaw: f32,
@@ -42,10 +47,12 @@ impl World {
             name: "demo_room".into(),
             tris: build_demo_room(),
             textures: Vec::new(),
+            materials: Vec::new(),
             light_hints: Vec::new(),
             light_seeds: Vec::new(),
             doors: Vec::new(),
             sky_tex_id: None,
+            skybox: None,
             is_external_map: false,
             body_start: Vec3::new(0.0, walk_cfg.radius, 4.2),
             start_yaw: 0.0,
@@ -76,7 +83,9 @@ impl World {
             name: map.name,
             tris: map.tris,
             textures: map.textures,
+            materials: Vec::new(),
             sky_tex_id: map.sky_tex_id,
+            skybox: None,
             is_external_map: true,
             body_start,
             start_yaw: map.spawn_yaw,
@@ -90,25 +99,25 @@ impl World {
     }
 
     pub fn from_obj_file(path: &Path) -> Result<Self, String> {
-        let tris = load_obj(path)?;
+        let map = obj::load_obj_map(path)?;
+        let walk_cfg = WalkConfig::default();
+        let body_start = map.spawn_pos + Vec3::new(0.0, walk_cfg.radius, 0.0);
         Ok(Self {
-            name: path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model.obj")
-                .to_string(),
-            tris,
-            textures: Vec::new(),
-            light_hints: Vec::new(),
-            light_seeds: Vec::new(),
+            name: map.name,
+            tris: map.tris,
+            textures: map.textures,
+            materials: map.materials,
+            light_hints: map.lights,
+            light_seeds: map.seed_points,
             doors: Vec::new(),
-            sky_tex_id: None,
+            sky_tex_id: map.sky_tex_id,
+            skybox: map.skybox,
             is_external_map: true,
-            body_start: Vec3::new(0.0, 1.5, 8.0),
-            start_yaw: 0.0,
-            default_fog_end: 20.0,
+            body_start,
+            start_yaw: map.spawn_yaw,
+            default_fog_end: map.default_fog_end,
             eye_height: DEFAULT_EYE_HEIGHT,
-            walk_cfg: WalkConfig::default(),
+            walk_cfg,
         })
     }
 }
@@ -151,6 +160,7 @@ pub struct Engine {
     world_bvh: Bvh,
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
+    skybox: Option<Skybox3D>,
     pub entities: EntityWorld,
     dynamic_tris: Vec<Tri>,
     dynamic_spans: Vec<EntityDrawSpan>,
@@ -252,6 +262,7 @@ impl Engine {
             world_tris,
             world_bvh,
             world_textures: scene.textures,
+            skybox: scene.skybox,
             entities,
             dynamic_tris: Vec::with_capacity(256),
             dynamic_spans: Vec::with_capacity(32),
@@ -363,6 +374,11 @@ impl Engine {
         self.lighting = Some(lighting);
         self.pvs = None;
         self.pvs_enabled = false;
+        self.skybox = if self.in_playground {
+            Some(Skybox3D::procedural_dusk())
+        } else {
+            None
+        };
         populate_default_entities(&mut self.entities, false, self.in_playground);
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
@@ -770,6 +786,7 @@ impl Engine {
                 }
             });
         let (clear_ms, rast_ms, drawn) = if self.stereo.enabled {
+            self.fb.set_time(self.elapsed);
             let t_rast = Instant::now();
             let w = self.fb.width;
             let h = self.fb.height;
@@ -783,9 +800,11 @@ impl Engine {
                     extra_tris,
                     shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
+                    skybox: self.skybox.as_ref(),
                     lightmap,
                     pvs: active_pvs,
                     flashlight,
+                    time_sec: self.elapsed,
                     cam: &render_cam,
                     cfg: &self.cfg,
                 },
@@ -798,6 +817,27 @@ impl Engine {
             let clear_ms = t_clear.elapsed().as_secs_f32() * 1000.0;
 
             let t_rast = Instant::now();
+            self.fb.set_time(self.elapsed);
+            if !self.cfg.debug_slivers
+                && let Some(sky) = self.skybox.as_ref()
+            {
+                let sky_cam = Camera {
+                    pos: sky.origin + render_cam.pos * sky.parallax,
+                    yaw: render_cam.yaw + sky.yaw_speed * self.elapsed,
+                    pitch: render_cam.pitch,
+                    fov_y_rad: render_cam.fov_y_rad,
+                    near: 0.05,
+                };
+                let mut sky_cfg = self.cfg;
+                sky_cfg.vertex_lighting = false;
+                sky_cfg.fog_enabled = false;
+                sky_cfg.specular_enabled = false;
+                sky_cfg.sky_tex_id = None;
+                self.fb.set_flashlight(None);
+                self.fb
+                    .draw_triangles(&sky.tris, &sky.textures, &sky_cam, &sky_cfg);
+                self.fb.capture_skybox_and_clear_depth();
+            }
             self.fb.set_flashlight(flashlight);
             let mut drawn = self.fb.draw_triangles_bvh_lightmapped_pvs(
                 &self.world_tris,

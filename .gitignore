@@ -17,3 +17,5 @@ Thumbs.db
 .tmp.driveupload/
 .tmp.drivedownload/
 desktop.ini
+*.obj
+/assets/

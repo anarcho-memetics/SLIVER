@@ -5,7 +5,7 @@ use crate::controller::WalkConfig;
 use crate::engine::World;
 use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints};
 use crate::motion::ContactResponse;
-use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Skybox3D, Texture, Tri};
 use crate::wad::WadDoor;
 use sliver_baker::pvs::{PvsConfig, PvsData, PvsTriInput, bake_pvs};
 use sliver_baker::slvg::{
@@ -19,6 +19,14 @@ use std::path::Path;
 
 /// Optional chunk storing dynamic sliding doors extracted from WAD sectors.
 const CHUNK_DOOR: [u8; 4] = *b"DOOR";
+/// Optional chunk storing per-triangle material flags and opacity (`Phase 4.3B`).
+const CHUNK_TMAT: [u8; 4] = *b"TMAT";
+/// Optional chunk storing alpha channels for RGBA textures (`Phase 4.3B`).
+const CHUNK_TEXA: [u8; 4] = *b"TEXA";
+/// Optional chunk storing per-triangle quantized UV scroll velocities (`Phase 4.3C`).
+const CHUNK_TSCR: [u8; 4] = *b"TSCR";
+/// Optional chunk storing an Unreal-style 3D skybox (`Phase 4.3C`).
+const CHUNK_SKY3: [u8; 4] = *b"SKY3";
 
 /// Ready-to-run scene produced either by baking a `World` or by loading a `.slvg` archive.
 pub struct BakedScene {
@@ -27,6 +35,7 @@ pub struct BakedScene {
     pub world_tris: Vec<Tri>,
     pub textures: Vec<Texture>,
     pub sky_tex_id: Option<u16>,
+    pub skybox: Option<Skybox3D>,
     pub is_external_map: bool,
     pub body_start: Vec3,
     pub start_yaw: f32,
@@ -89,6 +98,9 @@ impl BakedScene {
                         ],
                         normal: [n.x, n.y, n.z],
                         is_sky: t.tex_id == SKY_TEX,
+                        is_occluder: !t.mat_flags.contains(MaterialFlags::MASKED)
+                            && !t.mat_flags.contains(MaterialFlags::TRANSLUCENT)
+                            && !t.mat_flags.contains(MaterialFlags::ADDITIVE),
                     }
                 })
                 .collect();
@@ -101,6 +113,7 @@ impl BakedScene {
             world_tris,
             textures: world.textures,
             sky_tex_id: world.sky_tex_id,
+            skybox: world.skybox,
             is_external_map: world.is_external_map,
             body_start: world.body_start,
             start_yaw: world.start_yaw,
@@ -139,6 +152,22 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
     if !scene.doors.is_empty() {
         aw.push_chunk(CHUNK_DOOR, &encode_doors(&scene.doors)?)?;
     }
+    if scene
+        .world_tris
+        .iter()
+        .any(|t| t.mat_flags != MaterialFlags::NONE || t.opacity != 255)
+    {
+        aw.push_chunk(CHUNK_TMAT, &encode_tri_materials(&scene.world_tris)?)?;
+    }
+    if scene.textures.iter().any(|t| t.has_alpha) {
+        aw.push_chunk(CHUNK_TEXA, &encode_texture_alphas(&scene.textures)?)?;
+    }
+    if scene.world_tris.iter().any(|t| t.scroll_uv != [0, 0]) {
+        aw.push_chunk(CHUNK_TSCR, &encode_tri_scrolls(&scene.world_tris)?)?;
+    }
+    if let Some(sb) = scene.skybox.as_ref() {
+        aw.push_chunk(CHUNK_SKY3, &encode_skybox3d(sb)?)?;
+    }
 
     Ok(aw.finish())
 }
@@ -147,7 +176,10 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
 pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
     let archive = SlvgArchive::parse(bytes)?;
     let meta = decode_meta(archive.require_chunk(CHUNK_META)?)?;
-    let textures = decode_textures(archive.require_chunk(CHUNK_TEXS)?)?;
+    let mut textures = decode_textures(archive.require_chunk(CHUNK_TEXS)?)?;
+    if let Some(texa_bytes) = archive.chunk(CHUNK_TEXA) {
+        apply_texture_alphas(texa_bytes, &mut textures)?;
+    }
     if let Some(id) = meta.sky_tex_id
         && usize::from(id) >= textures.len()
     {
@@ -155,6 +187,12 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
     }
 
     let mut world_tris = decode_render_tris(archive.require_chunk(CHUNK_GEOM)?)?;
+    if let Some(tmat_bytes) = archive.chunk(CHUNK_TMAT) {
+        apply_tri_materials(tmat_bytes, &mut world_tris)?;
+    }
+    if let Some(tscr_bytes) = archive.chunk(CHUNK_TSCR) {
+        apply_tri_scrolls(tscr_bytes, &mut world_tris)?;
+    }
     let collision_tris = decode_collision_tris(archive.require_chunk(CHUNK_COLL)?)?;
     let lightmap = match archive.chunk(CHUNK_LMAP) {
         Some(lmap_bytes) => Some(decode_lightmap(lmap_bytes)?),
@@ -199,6 +237,10 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         }
         None => Vec::new(),
     };
+    let skybox = match archive.chunk(CHUNK_SKY3) {
+        Some(sky_bytes) => Some(decode_skybox3d(sky_bytes)?),
+        None => None,
+    };
 
     Ok(BakedScene {
         name: meta.name,
@@ -206,6 +248,7 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         world_tris,
         textures,
         sky_tex_id: meta.sky_tex_id,
+        skybox,
         is_external_map: meta.is_external_map,
         body_start: meta.body_start,
         start_yaw: meta.start_yaw,
@@ -479,6 +522,9 @@ fn read_render_tris(r: &mut SlvgReader<'_>) -> Result<Vec<Tri>, SlvgError> {
             light,
             tex_id,
             is_sliver: false,
+            mat_flags: MaterialFlags::NONE,
+            opacity: 255,
+            scroll_uv: [0, 0],
         });
     }
     Ok(out)
@@ -489,6 +535,158 @@ fn decode_render_tris(bytes: &[u8]) -> Result<Vec<Tri>, SlvgError> {
     let out = read_render_tris(&mut r)?;
     r.finish()?;
     Ok(out)
+}
+
+fn encode_tri_materials(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
+    let count =
+        u32::try_from(tris.len()).map_err(|_| SlvgError::InvalidData("too many tri materials"))?;
+    let mut w = SlvgWriter::with_capacity(4 + tris.len() * 2);
+    w.write_u32(count);
+    for t in tris {
+        w.write_u8(t.mat_flags.0);
+        w.write_u8(t.opacity);
+    }
+    Ok(w.into_bytes())
+}
+
+fn apply_tri_materials(bytes: &[u8], tris: &mut [Tri]) -> Result<(), SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let count = r.read_u32()? as usize;
+    if count != tris.len() {
+        return Err(SlvgError::InvalidData("TMAT count does not match GEOM"));
+    }
+    let raw = r.read_exact(count.checked_mul(2).ok_or(SlvgError::UnexpectedEof)?)?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    for (tri, &[flags, opacity]) in tris.iter_mut().zip(pairs) {
+        tri.mat_flags = MaterialFlags(flags);
+        tri.opacity = opacity;
+    }
+    r.finish()?;
+    Ok(())
+}
+
+fn encode_tri_scrolls(tris: &[Tri]) -> Result<Vec<u8>, SlvgError> {
+    let count =
+        u32::try_from(tris.len()).map_err(|_| SlvgError::InvalidData("too many tri scrolls"))?;
+    let mut w = SlvgWriter::with_capacity(4 + tris.len() * 2);
+    w.write_u32(count);
+    for t in tris {
+        w.write_u8(t.scroll_uv[0] as u8);
+        w.write_u8(t.scroll_uv[1] as u8);
+    }
+    Ok(w.into_bytes())
+}
+
+fn apply_tri_scrolls(bytes: &[u8], tris: &mut [Tri]) -> Result<(), SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let count = r.read_u32()? as usize;
+    if count != tris.len() {
+        return Err(SlvgError::InvalidData("TSCR count does not match GEOM"));
+    }
+    let raw = r.read_exact(count.checked_mul(2).ok_or(SlvgError::UnexpectedEof)?)?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    for (tri, &[su, sv]) in tris.iter_mut().zip(pairs) {
+        tri.scroll_uv = [su as i8, sv as i8];
+    }
+    r.finish()?;
+    Ok(())
+}
+
+fn write_blob(w: &mut SlvgWriter, bytes: &[u8]) -> Result<(), SlvgError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| SlvgError::InvalidData("blob too large"))?;
+    w.write_u32(len);
+    w.write_bytes(bytes);
+    Ok(())
+}
+
+fn encode_skybox3d(sb: &Skybox3D) -> Result<Vec<u8>, SlvgError> {
+    let tex_bytes = encode_textures(&sb.textures)?;
+    let texa_bytes = encode_texture_alphas(&sb.textures)?;
+    let geom_bytes = encode_render_tris(&sb.tris)?;
+    let tmat_bytes = encode_tri_materials(&sb.tris)?;
+    let tscr_bytes = encode_tri_scrolls(&sb.tris)?;
+    let mut w = SlvgWriter::with_capacity(
+        40 + tex_bytes.len()
+            + texa_bytes.len()
+            + geom_bytes.len()
+            + tmat_bytes.len()
+            + tscr_bytes.len(),
+    );
+    write_vec3(&mut w, sb.origin);
+    w.write_f32(sb.parallax);
+    w.write_f32(sb.yaw_speed);
+    write_blob(&mut w, &tex_bytes)?;
+    write_blob(&mut w, &texa_bytes)?;
+    write_blob(&mut w, &geom_bytes)?;
+    write_blob(&mut w, &tmat_bytes)?;
+    write_blob(&mut w, &tscr_bytes)?;
+    Ok(w.into_bytes())
+}
+
+fn read_blob<'a>(r: &mut SlvgReader<'a>) -> Result<&'a [u8], SlvgError> {
+    let len = r.read_u32()? as usize;
+    r.read_exact(len)
+}
+
+fn decode_skybox3d(bytes: &[u8]) -> Result<Skybox3D, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let origin = read_vec3(&mut r)?;
+    let parallax = r.read_f32()?;
+    let yaw_speed = r.read_f32()?;
+    let mut textures = decode_textures(read_blob(&mut r)?)?;
+    apply_texture_alphas(read_blob(&mut r)?, &mut textures)?;
+    let mut tris = decode_render_tris(read_blob(&mut r)?)?;
+    apply_tri_materials(read_blob(&mut r)?, &mut tris)?;
+    apply_tri_scrolls(read_blob(&mut r)?, &mut tris)?;
+    r.finish()?;
+    Ok(Skybox3D {
+        tris,
+        textures,
+        origin,
+        parallax,
+        yaw_speed,
+    })
+}
+
+fn encode_texture_alphas(textures: &[Texture]) -> Result<Vec<u8>, SlvgError> {
+    let alpha_count = textures.iter().filter(|t| t.has_alpha).count();
+    let count = u32::try_from(alpha_count)
+        .map_err(|_| SlvgError::InvalidData("too many alpha textures"))?;
+    let mut w = SlvgWriter::with_capacity(4 + alpha_count * 64);
+    w.write_u32(count);
+    for (idx, tex) in textures.iter().enumerate() {
+        if !tex.has_alpha {
+            continue;
+        }
+        let idx_u16 = u16::try_from(idx)
+            .map_err(|_| SlvgError::InvalidData("alpha texture index exceeds u16::MAX"))?;
+        w.write_u16(idx_u16);
+        for &px in &tex.pixels {
+            w.write_u8(((px >> 24) & 0xFF) as u8);
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+fn apply_texture_alphas(bytes: &[u8], textures: &mut [Texture]) -> Result<(), SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let count = r.read_u32()? as usize;
+    for _ in 0..count {
+        let idx = usize::from(r.read_u16()?);
+        let Some(tex) = textures.get_mut(idx) else {
+            return Err(SlvgError::InvalidData("TEXA texture index out of bounds"));
+        };
+        let raw = r.read_exact(tex.pixels.len())?;
+        let argb: Vec<u32> = tex
+            .pixels
+            .iter()
+            .zip(raw.iter())
+            .map(|(&rgb, &a)| (u32::from(a) << 24) | (rgb & 0x00FF_FFFF))
+            .collect();
+        *tex = Texture::new_with_alpha(tex.width, tex.height, argb);
+    }
+    r.finish()?;
+    Ok(())
 }
 
 fn encode_doors(doors: &[WadDoor]) -> Result<Vec<u8>, SlvgError> {
@@ -632,5 +830,41 @@ mod tests {
         assert_eq!(loaded.doors[0].closed_pos, baked.doors[0].closed_pos);
         assert_eq!(loaded.doors[0].open_pos, baked.doors[0].open_pos);
         assert_eq!(loaded.doors[0].tris.len(), 1);
+    }
+
+    #[test]
+    fn slvg_roundtrips_material_flags_and_texture_alpha() {
+        let mut baked = BakedScene::from_world(World::demo_room());
+        baked.textures.push(Texture::new_with_alpha(
+            2,
+            2,
+            vec![0xFFAA_BBCC, 0x0000_0000, 0x8011_2233, 0xFF44_5566],
+        ));
+        baked.world_tris[0].mat_flags = MaterialFlags::TRANSLUCENT;
+        baked.world_tris[0].opacity = 128;
+
+        let bytes = save_slvg(&baked).expect("save_slvg with TMAT/TEXA should succeed");
+        let loaded = load_slvg(&bytes).expect("load_slvg with TMAT/TEXA should succeed");
+        assert_eq!(loaded.world_tris[0].mat_flags, MaterialFlags::TRANSLUCENT);
+        assert_eq!(loaded.world_tris[0].opacity, 128);
+        assert!(loaded.textures[0].has_alpha);
+        assert_eq!(loaded.textures[0].pixels, baked.textures[0].pixels);
+    }
+
+    #[test]
+    fn slvg_roundtrips_scroll_uv_and_skybox3d() {
+        let mut baked = BakedScene::from_world(World::demo_room());
+        baked.world_tris[0].mat_flags = MaterialFlags::SCROLL_UV;
+        baked.world_tris[0].scroll_uv = [12, -4];
+        baked.skybox = Some(Skybox3D::procedural_dusk());
+
+        let bytes = save_slvg(&baked).expect("save_slvg with TSCR/SKY3 should succeed");
+        let loaded = load_slvg(&bytes).expect("load_slvg with TSCR/SKY3 should succeed");
+        assert_eq!(loaded.world_tris[0].scroll_uv, [12, -4]);
+        let sb = loaded.skybox.expect("3D skybox should roundtrip");
+        assert_eq!(sb.tris.len(), baked.skybox.as_ref().unwrap().tris.len());
+        assert_eq!(sb.textures.len(), 1);
+        assert!(sb.textures[0].has_alpha);
+        assert!((sb.parallax - 0.02).abs() < 1e-6);
     }
 }
