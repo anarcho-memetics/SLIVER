@@ -128,6 +128,11 @@ impl App {
                     println!("Dynamic light #{count} ({name})");
                 }
             }
+            KeyCode::KeyI => {
+                let mode = self.engine.cycle_gi_mode();
+                let (_, nodes, active, tris) = self.engine.gi_stats();
+                println!("Reactive GI: {mode} (nodes={nodes}, active={active}, tris={tris})");
+            }
             KeyCode::KeyC => {
                 self.engine.clear_point_lights();
                 println!("Dynamic lights cleared");
@@ -550,7 +555,7 @@ fn main() {
     engine.stereo.enabled = start_sbs;
 
     println!(
-        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | Esc quit"
+        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | I GI mode | Esc quit"
     );
 
     let event_loop = EventLoop::new().expect("Failed to create event loop");

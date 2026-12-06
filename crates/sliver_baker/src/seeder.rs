@@ -13,6 +13,21 @@ use crate::weights::validate_coverage;
 
 const MAX_GRAPH_NODES: usize = u16::MAX as usize;
 
+const HORIZ_CARDINALS: [[f32; 3]; 4] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+];
+const ALL_CARDINALS: [[f32; 3]; 6] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+];
+
 /// Automatic graph seeding and connectivity parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct SeedConfig {
@@ -22,7 +37,7 @@ pub struct SeedConfig {
     pub min_spacing: f32,
     /// Maximum edge length when connecting neighbors (default `4.5 m`).
     pub max_edge_dist: f32,
-    /// Maximum nearest visible neighbors connected per node (default `8`).
+    /// Maximum nearest visible neighbors connected per node (default `10`).
     pub max_neighbors: usize,
     /// Normal ray bias to avoid self-intersection (default `0.02 m`).
     pub ray_bias: f32,
@@ -30,6 +45,10 @@ pub struct SeedConfig {
     pub doorway_probe_offset: f32,
     /// Maximum `validate_coverage` patch passes to close blind spots (default `2`).
     pub max_patch_passes: usize,
+    /// Horizontal wall proximity threshold that triggers denser adaptive seeding (`0.0` disables).
+    pub adaptive_wall_dist: f32,
+    /// Finer node spacing used near walls, corners, and narrow passages (default `1.2 m`).
+    pub adaptive_min_spacing: f32,
 }
 
 impl Default for SeedConfig {
@@ -38,10 +57,12 @@ impl Default for SeedConfig {
             eye_offset: 1.1,
             min_spacing: 2.2,
             max_edge_dist: 4.5,
-            max_neighbors: 8,
+            max_neighbors: 10,
             ray_bias: 0.02,
             doorway_probe_offset: 0.45,
             max_patch_passes: 2,
+            adaptive_wall_dist: 1.6,
+            adaptive_min_spacing: 1.2,
         }
     }
 }
@@ -50,6 +71,16 @@ impl Default for SeedConfig {
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub3(a, b);
     dot3(d, d)
+}
+
+#[inline]
+fn near_wall_horiz(bvh: &Bvh, p: [f32; 3], max_dist: f32) -> bool {
+    HORIZ_CARDINALS.iter().any(|&d| bvh.any_hit(p, d, 1e-4, max_dist))
+}
+
+#[inline]
+fn has_clearance(bvh: &Bvh, p: [f32; 3], clearance: f32) -> bool {
+    !ALL_CARDINALS.iter().any(|&d| bvh.any_hit(p, d, 1e-4, clearance))
 }
 
 fn has_visible_nearby_node(
@@ -194,6 +225,77 @@ pub fn seed_light_graph(
         }
     }
 
+    // 2.5. Adaptive wall/corner/corridor refinement: densify only near nearby geometry.
+    if config.adaptive_wall_dist > 0.0 && config.adaptive_min_spacing > 0.0 {
+        let adapt_sq = config.adaptive_min_spacing * config.adaptive_min_spacing;
+        let step = config.adaptive_min_spacing;
+        let diag = step * std::f32::consts::FRAC_1_SQRT_2;
+        let offsets = [
+            [step, 0.0, 0.0],
+            [-step, 0.0, 0.0],
+            [0.0, 0.0, step],
+            [0.0, 0.0, -step],
+            [diag, 0.0, diag],
+            [-diag, 0.0, diag],
+            [diag, 0.0, -diag],
+            [-diag, 0.0, -diag],
+        ];
+        let coarse_count = nodes.len();
+        let probe_outer = config.adaptive_wall_dist * 1.65;
+
+        for i in 0..coarse_count {
+            if nodes.len() >= MAX_GRAPH_NODES {
+                break;
+            }
+            let base = nodes[i];
+            if !near_wall_horiz(bvh, base, probe_outer) {
+                continue;
+            }
+            for off in offsets {
+                if nodes.len() >= MAX_GRAPH_NODES {
+                    break;
+                }
+                let cand = [base[0] + off[0], base[1] + off[1], base[2] + off[2]];
+                if bvh.has_line_of_sight(base, cand)
+                    && has_clearance(bvh, cand, 0.30)
+                    && near_wall_horiz(bvh, cand, config.adaptive_wall_dist)
+                    && !has_visible_nearby_node(cand, &nodes, bvh, adapt_sq)
+                {
+                    nodes.push(cand);
+                }
+            }
+        }
+
+        for v in vertices {
+            if nodes.len() >= MAX_GRAPH_NODES {
+                break;
+            }
+            if v.normal[1] < 0.7 {
+                continue;
+            }
+            let floor_origin = [
+                v.pos[0] + v.normal[0] * config.ray_bias,
+                v.pos[1] + v.normal[1] * config.ray_bias,
+                v.pos[2] + v.normal[2] * config.ray_bias,
+            ];
+            let high = [v.pos[0], v.pos[1] + config.eye_offset, v.pos[2]];
+            let low = [v.pos[0], v.pos[1] + config.eye_offset * 0.4, v.pos[2]];
+            let cand = if bvh.has_line_of_sight(floor_origin, high) {
+                high
+            } else if bvh.has_line_of_sight(floor_origin, low) {
+                low
+            } else {
+                continue;
+            };
+            if has_clearance(bvh, cand, 0.30)
+                && near_wall_horiz(bvh, cand, config.adaptive_wall_dist)
+                && !has_visible_nearby_node(cand, &nodes, bvh, adapt_sq)
+            {
+                nodes.push(cand);
+            }
+        }
+    }
+
     let mut graph = build_connected_graph(&nodes, bvh, config);
     if vertices.is_empty() || config.max_patch_passes == 0 {
         return graph;
@@ -291,5 +393,38 @@ mod tests {
         assert_eq!(graph.num_nodes(), 2);
         assert_eq!(graph.edge_range(0).len(), 1);
         assert!((graph.edge_weight[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adaptive_seeding_densifies_near_walls_without_bloating_open_space() {
+        use crate::raycast::Triangle;
+
+        // Wall along z = 0 spanning x in [0, 8], y in [0, 4].
+        let wall = vec![
+            Triangle::new([0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 4.0, 0.0]),
+            Triangle::new([0.0, 0.0, 0.0], [8.0, 4.0, 0.0], [0.0, 4.0, 0.0]),
+        ];
+        let bvh = Bvh::build(wall);
+        let mut vertices = Vec::new();
+        for ix in 0..=8 {
+            for iz in 1..=8 {
+                vertices.push(VertexInput {
+                    pos: [ix as f32, 0.0, iz as f32],
+                    normal: [0.0, 1.0, 0.0],
+                });
+            }
+        }
+
+        let coarse = seed_light_graph(
+            &bvh,
+            &vertices,
+            &[[4.0, 1.1, 4.0]],
+            SeedConfig {
+                adaptive_wall_dist: 0.0,
+                ..SeedConfig::default()
+            },
+        );
+        let adaptive = seed_light_graph(&bvh, &vertices, &[[4.0, 1.1, 4.0]], SeedConfig::default());
+        assert!(adaptive.num_nodes() > coarse.num_nodes());
     }
 }

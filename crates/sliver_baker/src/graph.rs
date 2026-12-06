@@ -56,6 +56,25 @@ impl LightGraph {
         range.end - range.start
     }
 
+    #[inline]
+    pub fn has_edge(&self, a: u16, b: u16) -> bool {
+        self.edge_dst[self.edge_range(a)].contains(&b)
+    }
+
+    /// Returns `true` if `a == b`, they share a direct edge, or they share a common neighbor.
+    #[inline]
+    pub fn shares_neighbor_or_edge(&self, a: u16, b: u16) -> bool {
+        if a == b {
+            return true;
+        }
+       let ra = &self.edge_dst[self.edge_range(a)];
+        if ra.contains(&b) {
+            return true;
+        }
+        let rb = &self.edge_dst[self.edge_range(b)];
+        ra.iter().any(|na| rb.contains(na))
+    }
+
     /// Validates SoA and CSR structural invariants.
     pub fn validate(&self) -> Result<(), &'static str> {
         let n = self.num_nodes();

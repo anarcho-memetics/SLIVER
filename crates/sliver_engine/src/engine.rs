@@ -418,6 +418,22 @@ impl Engine {
         false
     }
 
+    /// Cycles reactive Global Illumination mode: `PURE-GRAPH` -> `HYBRID-BVH` -> `OFF`.
+    pub fn cycle_gi_mode(&mut self) -> &'static str {
+        if let Some(l) = self.lighting.as_mut() {
+            l.gi_mode = l.gi_mode.next();
+            return l.gi_mode.label();
+        }
+        "OFF"
+    }
+
+    /// Returns `(mode_label, total_nodes, active_gi_nodes, updated_gi_tris)`.
+    pub fn gi_stats(&self) -> (&'static str, usize, usize, usize) {
+        self.lighting
+            .as_ref()
+            .map_or(("OFF", 0, 0, 0), |l| l.gi_stats())
+    }
+
     pub fn add_point_light(&mut self, light: DynamicPointLight) -> usize {
         if let Some(l) = self.lighting.as_mut() {
             l.point_lights.push(light);

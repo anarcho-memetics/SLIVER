@@ -19,7 +19,7 @@ use sliver_baker::lightmap::{
 use sliver_baker::raycast::{Bvh, Triangle};
 use sliver_baker::seeder::{SeedConfig, seed_light_graph};
 use sliver_baker::subdivide::{SubdivConfig, SubdivTriangle, SubdivVertex, subdivide_mesh};
-use sliver_baker::weights::VertexBinding;
+use sliver_baker::weights::{DEFAULT_RAY_BIAS, VertexBinding, compute_vertex_binding};
 use sliver_math::Vec3;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +31,516 @@ const VIS_SMOOTH_ALPHA: f32 = 0.60;
 /// `LightGraph::dir_{x,y,z}` defaults to `(0, -1, 0)` (light travel direction).
 /// Flip to `true` if `sliver_baker::direct` stores vectors pointing toward the light instead.
 const GRAPH_DIR_POINTS_TO_LIGHT: bool = false;
+
+/// Maximum wall probe range encoded in `GraphEnv::face_dist` (`255` = open).
+pub const ENV_MAX_DIST: f32 = 6.0;
+pub const ENV_OPEN_DIST: u8 = 255;
+
+const GI_SMOOTH_ALPHA: f32 = 0.28;
+const GI_FLASHLIGHT_GAIN: f32 = 0.42;
+const GI_POINT_GAIN: f32 = 0.26;
+
+const CARDINAL_DIRS: [Vec3; 6] = [
+    Vec3::new(1.0, 0.0, 0.0),
+    Vec3::new(-1.0, 0.0, 0.0),
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.0, -1.0, 0.0),
+    Vec3::new(0.0, 0.0, 1.0),
+    Vec3::new(0.0, 0.0, -1.0),
+];
+
+/// Active reactive Global Illumination solver mode (switchable live for benchmarking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiMode {
+    Off,
+    /// Zero runtime BVH raycasts: marches `NodeGrid` + 6-face `GraphEnv` + graph topology.
+    PureGraph,
+    /// Exact BVH ray hits injected into the same `LightGraph` 2-hop bounce network.
+    Hybrid,
+}
+
+impl GiMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::PureGraph => Self::Hybrid,
+            Self::Hybrid => Self::Off,
+            Self::Off => Self::PureGraph,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::PureGraph => "PURE-GRAPH",
+            Self::Hybrid => "HYBRID-BVH",
+        }
+    }
+}
+
+/// Compact 6-face geometric/albedo environment summary per `LightGraph` node (24 bytes/node).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphEnv {
+    /// Average wall albedo in `+X, -X, +Y, -Y, +Z, -Z` cones.
+    pub face_albedo: Vec<[[u8; 3]; 6]>,
+    /// Quantized nearest wall distance (`0..=254` -> `0..=ENV_MAX_DIST`, `255` = open).
+    pub face_dist: Vec<[u8; 6]>,
+}
+
+impl GraphEnv {
+    pub fn empty(num_nodes: usize) -> Self {
+        Self {
+            face_albedo: vec![[[115, 115, 115]; 6]; num_nodes],
+            face_dist: vec![[ENV_OPEN_DIST; 6]; num_nodes],
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.face_albedo.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.face_albedo.is_empty()
+    }
+
+    #[inline]
+    pub fn face_dist_m(&self, node: usize, face: usize) -> f32 {
+        let d = self.face_dist[node][face];
+        if d == ENV_OPEN_DIST {
+            ENV_MAX_DIST
+        } else {
+            f32::from(d) * (ENV_MAX_DIST / 254.0)
+        }
+    }
+
+    #[inline]
+    pub fn face_albedo_f32(&self, node: usize, face: usize) -> [f32; 3] {
+        let c = self.face_albedo[node][face];
+        [
+            f32::from(c[0]) * (1.0 / 255.0),
+            f32::from(c[1]) * (1.0 / 255.0),
+            f32::from(c[2]) * (1.0 / 255.0),
+        ]
+    }
+
+    /// Precomputes average wall tint per node for 2nd-hop color bleeding.
+    fn compute_avg_albedos(&self) -> Vec<[f32; 3]> {
+        let n = self.len();
+        let mut out = vec![[0.45f32; 3]; n];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let mut sum = [0.0f32; 3];
+            let mut count = 0.0f32;
+            for f in 0..6 {
+                if self.face_dist[i][f] < ENV_OPEN_DIST {
+                    let c = self.face_albedo_f32(i, f);
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                    count += 1.0;
+                }
+            }
+            if count > 0.0 {
+                let inv = 1.0 / count;
+                *dst = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            }
+        }
+        out
+    }
+}
+
+/// Uniform 3D CSR spatial grid for O(1) `LightGraph` node lookups regardless of graph density.
+struct NodeGrid {
+    min: Vec3,
+    inv_cell: f32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cell_offsets: Vec<u32>,
+    cell_nodes: Vec<u16>,
+}
+
+impl NodeGrid {
+    fn build(graph: &LightGraph) -> Self {
+        let n = graph.num_nodes();
+        if n == 0 {
+            return Self {
+                min: Vec3::ZERO,
+                inv_cell: 0.5,
+                nx: 1,
+                ny: 1,
+                nz: 1,
+                cell_offsets: vec![0, 0],
+                cell_nodes: Vec::new(),
+            };
+        }
+
+        let (mut min_x, mut min_y, mut min_z) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y, mut max_z) =
+            (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for i in 0..n {
+            min_x = min_x.min(graph.pos_x[i]);
+            min_y = min_y.min(graph.pos_y[i]);
+            min_z = min_z.min(graph.pos_z[i]);
+            max_x = max_x.max(graph.pos_x[i]);
+            max_y = max_y.max(graph.pos_y[i]);
+            max_z = max_z.max(graph.pos_z[i]);
+        }
+        let min = Vec3::new(min_x - 0.1, min_y - 0.1, min_z - 0.1);
+        let span_x = (max_x - min_x + 0.2).max(1.0);
+        let span_y = (max_y - min_y + 0.2).max(1.0);
+        let span_z = (max_z - min_z + 0.2).max(1.0);
+
+        let mut cell_size = 2.0f32;
+        let (nx, ny, nz) = loop {
+            let gx = ((span_x / cell_size).ceil() as usize).max(1);
+            let gy = ((span_y / cell_size).ceil() as usize).max(1);
+            let gz = ((span_z / cell_size).ceil() as usize).max(1);
+            if gx.saturating_mul(gy).saturating_mul(gz) <= 65_536 {
+                break (gx, gy, gz);
+            }
+            cell_size *= 1.35;
+        };
+        let inv_cell = 1.0 / cell_size;
+        let total_cells = nx * ny * nz;
+
+        let mut counts = vec![0u32; total_cells];
+        let cell_of = |px: f32, py: f32, pz: f32| -> usize {
+            let cx = (((px - min.x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let cy = (((py - min.y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let cz = (((pz - min.z) * inv_cell).floor() as isize).clamp(0, nz as isize - 1) as usize;
+            (cz * ny + cy) * nx + cx
+        };
+
+        for i in 0..n {
+            counts[cell_of(graph.pos_x[i], graph.pos_y[i], graph.pos_z[i])] += 1;
+        }
+
+        let mut cell_offsets = Vec::with_capacity(total_cells + 1);
+        let mut acc = 0u32;
+        cell_offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            cell_offsets.push(acc);
+        }
+
+        let mut write_pos = cell_offsets[..total_cells].to_vec();
+        let mut cell_nodes = vec![0u16; n];
+        for i in 0..n {
+            let c = cell_of(graph.pos_x[i], graph.pos_y[i], graph.pos_z[i]);
+            let slot = write_pos[c] as usize;
+            cell_nodes[slot] = i as u16;
+            write_pos[c] += 1;
+        }
+
+        Self {
+            min,
+            inv_cell,
+            nx,
+            ny,
+            nz,
+            cell_offsets,
+            cell_nodes,
+        }
+    }
+
+    #[inline]
+    fn for_each_in_radius<F: FnMut(u16, f32)>(
+        &self,
+        graph: &LightGraph,
+        pos: Vec3,
+        radius: f32,
+        mut f: F,
+    ) {
+        if self.cell_nodes.is_empty() || radius <= 0.0 {
+            return;
+        }
+        let r2 = radius * radius;
+        let x0 = (((pos.x - radius - self.min.x) * self.inv_cell).floor() as isize).max(0);
+        let x1 = (((pos.x + radius - self.min.x) * self.inv_cell).floor() as isize)
+            .min(self.nx as isize - 1);
+        let y0 = (((pos.y - radius - self.min.y) * self.inv_cell).floor() as isize).max(0);
+        let y1 = (((pos.y + radius - self.min.y) * self.inv_cell).floor() as isize)
+            .min(self.ny as isize - 1);
+        let z0 = (((pos.z - radius - self.min.z) * self.inv_cell).floor() as isize).max(0);
+        let z1 = (((pos.z + radius - self.min.z) * self.inv_cell).floor() as isize)
+            .min(self.nz as isize - 1);
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return;
+        }
+
+        for cz in z0..=z1 {
+            let z_base = (cz as usize) * self.ny;
+            for cy in y0..=y1 {
+                let row_base = (z_base + cy as usize) * self.nx;
+                for cx in x0..=x1 {
+                    let cell = row_base + cx as usize;
+                    let start = self.cell_offsets[cell] as usize;
+                    let end = self.cell_offsets[cell + 1] as usize;
+                    for &nid in &self.cell_nodes[start..end] {
+                        let d2 = node_dist_sq(graph, nid, pos);
+                        if d2 <= r2 {
+                            f(nid, d2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn query_nearest(&self, graph: &LightGraph, pos: Vec3, max_radius: f32) -> Option<(u16, f32)> {
+        let mut best: Option<(u16, f32)> = None;
+        self.for_each_in_radius(graph, pos, max_radius, |nid, d2| {
+            if best.is_none_or(|(_, bd2)| d2 < bd2) {
+                best = Some((nid, d2));
+            }
+        });
+        best
+    }
+
+    /// Nearest node with unobstructed line of sight from `pos` and on the positive side of `normal`.
+    #[inline]
+    fn query_nearest_visible(
+        &self,
+        graph: &LightGraph,
+        bvh: &Bvh,
+        pos: Vec3,
+        normal: Option<Vec3>,
+        max_radius: f32,
+    ) -> Option<(u16, f32)> {
+        let mut best: Option<(u16, f32)> = None;
+        let orig = [pos.x, pos.y, pos.z];
+        self.for_each_in_radius(graph, pos, max_radius, |nid, d2| {
+            if best.is_some_and(|(_, bd2)| d2 >= bd2) {
+                return;
+            }
+            let ni = usize::from(nid);
+            let np = Vec3::new(graph.pos_x[ni], graph.pos_y[ni], graph.pos_z[ni]);
+            if let Some(n) = normal
+                && (np - pos).dot(n) < -0.02
+            {
+                return;
+            }
+            if bvh.has_line_of_sight(orig, [np.x, np.y, np.z]) {
+                best = Some((nid, d2));
+            }
+        });
+        best
+    }
+}
+
+/// CSR inverse index mapping each `LightGraph` node to the static triangles bound to it.
+struct NodeTriMap {
+    offsets: Vec<u32>,
+    tris: Vec<u32>,
+}
+
+impl NodeTriMap {
+    fn build(num_nodes: usize, baked_tris: &[[BakedVertex; 3]]) -> Self {
+        if num_nodes == 0 {
+            return Self {
+                offsets: vec![0],
+                tris: Vec::new(),
+            };
+        }
+        let mut counts = vec![0u32; num_nodes];
+        let mut unique = [0u16; 12];
+        for tri in baked_tris {
+            let mut ulen = 0usize;
+            for bv in tri {
+                for k in 0..bv.binding.len() {
+                    let nid = bv.binding.nodes[k];
+                    if usize::from(nid) < num_nodes && !unique[..ulen].contains(&nid) {
+                        unique[ulen] = nid;
+                        ulen += 1;
+                    }
+                }
+            }
+            for &nid in &unique[..ulen] {
+                counts[usize::from(nid)] += 1;
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(num_nodes + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut write_pos = offsets[..num_nodes].to_vec();
+        let mut tris = vec![0u32; acc as usize];
+
+        for (tri_idx, tri) in baked_tris.iter().enumerate() {
+            let mut ulen = 0usize;
+            for bv in tri {
+                for k in 0..bv.binding.len() {
+                    let nid = bv.binding.nodes[k];
+                    if usize::from(nid) < num_nodes && !unique[..ulen].contains(&nid) {
+                        unique[ulen] = nid;
+                        ulen += 1;
+                    }
+                }
+            }
+            for &nid in &unique[..ulen] {
+                let ni = usize::from(nid);
+                tris[write_pos[ni] as usize] = tri_idx as u32;
+                write_pos[ni] += 1;
+            }
+        }
+
+        Self { offsets, tris }
+    }
+
+    #[inline]
+    fn tris_for_node(&self, node: usize) -> &[u32] {
+        let start = self.offsets[node] as usize;
+        let end = self.offsets[node + 1] as usize;
+        &self.tris[start..end]
+    }
+}
+
+/// Reusable zero-allocation scratch buffers for reactive GI propagation and temporal smoothing.
+struct ReactiveGiState {
+    env: GraphEnv,
+    node_avg_albedo: Vec<[f32; 3]>,
+    node_grid: NodeGrid,
+    node_tri_map: NodeTriMap,
+    tri_albedo: Vec<[f32; 3]>,
+
+    inject_rgb: Vec<[f32; 3]>,
+    inject_stamp: Vec<u32>,
+    inject_list: Vec<u16>,
+
+    hop1_rgb: Vec<[f32; 3]>,
+    hop1_dir: Vec<[f32; 3]>,
+    hop1_stamp: Vec<u32>,
+    hop1_list: Vec<u16>,
+
+    target_rgb: Vec<[f32; 3]>,
+    target_stamp: Vec<u32>,
+    target_list: Vec<u16>,
+
+    smooth_r: Vec<f32>,
+    smooth_g: Vec<f32>,
+    smooth_b: Vec<f32>,
+    work_stamp: Vec<u32>,
+    work_nodes: Vec<u16>,
+    active_nodes: Vec<u16>,
+
+    tri_flags: Vec<u8>,
+    work_tris: Vec<u32>,
+    stamp: u32,
+    last_active_nodes: usize,
+    last_dirty_tris: usize,
+}
+
+impl ReactiveGiState {
+    fn new(
+        graph: &LightGraph,
+        env: GraphEnv,
+        baked_tris: &[[BakedVertex; 3]],
+        tri_albedo: Vec<[f32; 3]>,
+    ) -> Self {
+        let n = graph.num_nodes();
+        let t = baked_tris.len();
+        let node_avg_albedo = env.compute_avg_albedos();
+        let node_grid = NodeGrid::build(graph);
+        let node_tri_map = NodeTriMap::build(n, baked_tris);
+        Self {
+            env,
+            node_avg_albedo,
+            node_grid,
+            node_tri_map,
+            tri_albedo,
+            inject_rgb: vec![[0.0; 3]; n],
+            inject_stamp: vec![0; n],
+            inject_list: Vec::with_capacity(n.min(128)),
+            hop1_rgb: vec![[0.0; 3]; n],
+            hop1_dir: vec![[0.0; 3]; n],
+            hop1_stamp: vec![0; n],
+            hop1_list: Vec::with_capacity(n.min(256)),
+            target_rgb: vec![[0.0; 3]; n],
+            target_stamp: vec![0; n],
+            target_list: Vec::with_capacity(n.min(256)),
+            smooth_r: vec![0.0; n],
+            smooth_g: vec![0.0; n],
+            smooth_b: vec![0.0; n],
+            work_stamp: vec![0; n],
+            work_nodes: Vec::with_capacity(n.min(256)),
+            active_nodes: Vec::with_capacity(n.min(256)),
+            tri_flags: vec![0; t],
+            work_tris: Vec::with_capacity(t.min(1024)),
+            stamp: 0,
+            last_active_nodes: 0,
+            last_dirty_tris: 0,
+        }
+    }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.inject_stamp.fill(0);
+            self.hop1_stamp.fill(0);
+            self.target_stamp.fill(0);
+            self.work_stamp.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+
+    #[inline]
+    fn add_inject(&mut self, node: u16, rgb: [f32; 3], stamp: u32) {
+        let i = usize::from(node);
+        if i >= self.inject_rgb.len() {
+            return;
+        }
+        if self.inject_stamp[i] != stamp {
+            self.inject_stamp[i] = stamp;
+            self.inject_rgb[i] = rgb;
+            self.inject_list.push(node);
+        } else {
+            self.inject_rgb[i][0] += rgb[0];
+            self.inject_rgb[i][1] += rgb[1];
+            self.inject_rgb[i][2] += rgb[2];
+        }
+    }
+
+    #[inline]
+    fn add_hop1(&mut self, node: u16, rgb: [f32; 3], dir: [f32; 3], stamp: u32) {
+        let i = usize::from(node);
+        let w = rgb[0].max(rgb[1]).max(rgb[2]);
+        if self.hop1_stamp[i] != stamp {
+            self.hop1_stamp[i] = stamp;
+            self.hop1_rgb[i] = rgb;
+            self.hop1_dir[i] = [dir[0] * w, dir[1] * w, dir[2] * w];
+            self.hop1_list.push(node);
+        } else {
+            self.hop1_rgb[i][0] += rgb[0];
+            self.hop1_rgb[i][1] += rgb[1];
+            self.hop1_rgb[i][2] += rgb[2];
+            self.hop1_dir[i][0] += dir[0] * w;
+            self.hop1_dir[i][1] += dir[1] * w;
+            self.hop1_dir[i][2] += dir[2] * w;
+        }
+    }
+
+    #[inline]
+    fn add_target(&mut self, node: u16, rgb: [f32; 3], stamp: u32) {
+        let i = usize::from(node);
+        if self.target_stamp[i] != stamp {
+            self.target_stamp[i] = stamp;
+            self.target_rgb[i] = rgb;
+            self.target_list.push(node);
+        } else {
+            self.target_rgb[i][0] += rgb[0];
+            self.target_rgb[i][1] += rgb[1];
+            self.target_rgb[i][2] += rgb[2];
+        }
+    }
+}
 
 /// Runtime omnidirectional dynamic light (torches, flares, projectiles, explosions).
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +589,7 @@ struct CachedPointLight {
     sig: PointLightSig,
     tri_deltas: Vec<(u32, [[f32; 3]; 3])>,
     lm_deltas: Vec<(u32, [f32; 3])>,
+    gi_hybrid_inject: Vec<(u16, [f32; 3])>,
 }
 
 /// Baked lighting state + zero-allocation per-frame dynamic propagation for one scene.
@@ -128,6 +639,9 @@ pub struct SceneLighting {
     pub player_anchor: u16,
     pub flashlight_on: bool,
     pub last_visited_nodes: usize,
+    /// Reactive GI mode (`PureGraph` by default; toggleable live against `Hybrid` and `Off`).
+    pub gi_mode: GiMode,
+    gi: ReactiveGiState,
     static_synced: bool,
 }
 
@@ -213,6 +727,7 @@ impl SceneLighting {
             LightmapConfig::default(),
         );
 
+        let (tri_uvert, uvert_count) = build_unique_vertex_map(&render_tris);
         let dyn_layer = DynamicLayer::new(graph.num_nodes());
         let mut baked_tris = Vec::with_capacity(render_tris.len());
         let mut static_u8 = Vec::with_capacity(render_tris.len());
@@ -229,8 +744,20 @@ impl SceneLighting {
             baked_tris.push([bv; 3]);
             static_u8.push([[0, 0, 0]; 3]);
         }
+        populate_vertex_bindings(
+            &graph,
+            &bvh,
+            &render_tris,
+            &tri_uvert,
+            uvert_count,
+            &mut baked_tris,
+        );
 
-        let (tri_uvert, uvert_count) = build_unique_vertex_map(&render_tris);
+        let world_bvh = raycast::build_scene_bvh(&render_tris);
+        let tri_albedo = compute_tri_albedos(&render_tris, textures);
+        let env = build_graph_env(&graph, &render_tris, &world_bvh, &tri_albedo);
+        let gi = ReactiveGiState::new(&graph, env, &baked_tris, tri_albedo);
+
         let dirty_flags = vec![0u8; render_tris.len()];
         let point_base_u8 = static_u8.clone();
         let point_accum = vec![[[0.0f32; 3]; 3]; render_tris.len()];
@@ -269,6 +796,8 @@ impl SceneLighting {
             player_anchor: 0,
             flashlight_on: true,
             last_visited_nodes: 0,
+            gi_mode: GiMode::PureGraph,
+            gi,
             static_synced: true,
         };
         (render_tris, state)
@@ -279,13 +808,30 @@ impl SceneLighting {
         &self.baked_tris
     }
 
+    /// Read-only access to the 6-face node environment table for `.slvg` export.
+    pub fn graph_env(&self) -> &GraphEnv {
+        &self.gi.env
+    }
+
+    /// Returns `(mode_label, total_nodes, active_gi_nodes, updated_gi_tris)`.
+    pub fn gi_stats(&self) -> (&'static str, usize, usize, usize) {
+        (
+            self.gi_mode.label(),
+            self.graph.num_nodes(),
+            self.gi.last_active_nodes,
+            self.gi.last_dirty_tris,
+        )
+    }
+
     /// Restores a baked `SceneLighting` loaded from `.slvg` without running `bake()`.
     /// Recomputes `static_u8`, updates `render_tris[i].vlight`, and rebuilds the raycast BVH.
     pub fn from_baked(
         render_tris: &mut [Tri],
+        textures: &[Texture],
         graph: LightGraph,
-        baked_tris: Vec<[BakedVertex; 3]>,
+        mut baked_tris: Vec<[BakedVertex; 3]>,
         lightmap: Option<LightmapAtlas>,
+        env: Option<GraphEnv>,
     ) -> Result<Self, &'static str> {
         graph.validate()?;
         if baked_tris.len() != render_tris.len() {
@@ -297,6 +843,7 @@ impl SceneLighting {
             return Err("lightmap tri_uvs length does not match render_tris");
         }
         let bvh = build_bvh_from_tris(render_tris);
+        let (tri_uvert, uvert_count) = build_unique_vertex_map(render_tris);
         let dyn_layer = DynamicLayer::new(graph.num_nodes());
         let mut static_u8 = Vec::with_capacity(render_tris.len());
 
@@ -305,6 +852,19 @@ impl SceneLighting {
                 tri.lm_uv = uvs;
                 tri.vlight = [[0, 0, 0]; 3];
                 static_u8.push([[0, 0, 0]; 3]);
+            }
+            let has_bindings = baked_tris
+                .iter()
+                .any(|t| t.iter().any(|bv| !bv.binding.is_empty()));
+            if !has_bindings && graph.num_nodes() > 0 {
+                populate_vertex_bindings(
+                    &graph,
+                    &bvh,
+                    render_tris,
+                    &tri_uvert,
+                    uvert_count,
+                    &mut baked_tris,
+                );
             }
         } else {
             for (tri, baked) in render_tris.iter_mut().zip(&baked_tris) {
@@ -318,7 +878,13 @@ impl SceneLighting {
             }
         }
 
-        let (tri_uvert, uvert_count) = build_unique_vertex_map(render_tris);
+        let world_bvh = raycast::build_scene_bvh(render_tris);
+        let tri_albedo = compute_tri_albedos(render_tris, textures);
+        let env = match env {
+            Some(e) if e.len() == graph.num_nodes() => e,
+            _ => build_graph_env(&graph, render_tris, &world_bvh, &tri_albedo),
+        };
+        let gi = ReactiveGiState::new(&graph, env, &baked_tris, tri_albedo);
         let dirty_flags = vec![0u8; render_tris.len()];
         let point_base_u8 = static_u8.clone();
         let point_accum = vec![[[0.0f32; 3]; 3]; render_tris.len()];
@@ -360,6 +926,8 @@ impl SceneLighting {
             player_anchor: 0,
             flashlight_on: true,
             last_visited_nodes: 0,
+            gi_mode: GiMode::PureGraph,
+            gi,
             static_synced: true,
         })
     }
@@ -406,6 +974,15 @@ impl SceneLighting {
                     } else {
                         Vec::new()
                     };
+                    let gi_hybrid_inject = sample_point_light_hybrid_bounce(
+                        pl,
+                        render_tris,
+                        world_bvh,
+                        &self.bvh,
+                        &self.gi.tri_albedo,
+                        &self.graph,
+                        &self.gi.node_grid,
+                    );
                     for &(idx_u32, rgb) in &lm_deltas {
                         let i = idx_u32 as usize;
                         self.lm_point_accum[i][0] += rgb[0];
@@ -424,6 +1001,7 @@ impl SceneLighting {
                         sig,
                         tri_deltas: Vec::new(),
                         lm_deltas,
+                        gi_hybrid_inject,
                     });
                 }
                 return;
@@ -466,10 +1044,20 @@ impl SceneLighting {
                 } else {
                     Vec::new()
                 };
+                let gi_hybrid_inject = sample_point_light_hybrid_bounce(
+                    pl,
+                    render_tris,
+                    world_bvh,
+                    &self.bvh,
+                    &self.gi.tri_albedo,
+                    &self.graph,
+                    &self.gi.node_grid,
+                );
                 new_cached.push(CachedPointLight {
                     sig,
                     tri_deltas: Vec::new(),
                     lm_deltas,
+                    gi_hybrid_inject,
                 });
             }
 
@@ -589,6 +1177,7 @@ impl SceneLighting {
                 sig,
                 tri_deltas: deltas,
                 lm_deltas: Vec::new(),
+                gi_hybrid_inject: Vec::new(),
             });
         }
 
@@ -639,6 +1228,290 @@ impl SceneLighting {
         self.cached_points = new_cached;
     }
 
+    /// Updates reactive Global Illumination (`PureGraph` or `Hybrid`) on lightmapped scenes,
+    /// writing colored indirect bounce into `tri.vlight` (sparse) and `dyn_layer` (entities).
+    fn update_reactive_gi(
+        &mut self,
+        render_tris: &mut [Tri],
+        world_bvh: &sliver_math::Bvh,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+    ) -> usize {
+        let n = self.graph.num_nodes();
+        if n == 0 {
+            return 0;
+        }
+
+        if self.gi_mode == GiMode::Off {
+            if !self.gi.active_nodes.is_empty() {
+                self.dyn_layer.reset_dirty();
+                self.gi.work_tris.clear();
+                for &nid in &self.gi.active_nodes {
+                    let i = usize::from(nid);
+                    self.gi.smooth_r[i] = 0.0;
+                    self.gi.smooth_g[i] = 0.0;
+                    self.gi.smooth_b[i] = 0.0;
+                    for &tri_idx in self.gi.node_tri_map.tris_for_node(i) {
+                        let ti = tri_idx as usize;
+                        if self.gi.tri_flags[ti] == 0 {
+                            self.gi.tri_flags[ti] = 1;
+                            self.gi.work_tris.push(tri_idx);
+                        }
+                    }
+                }
+                for &tri_idx in &self.gi.work_tris {
+                    let ti = tri_idx as usize;
+                    render_tris[ti].vlight = [[0, 0, 0]; 3];
+                    self.gi.tri_flags[ti] = 0;
+                }
+                self.gi.active_nodes.clear();
+                self.gi.work_tris.clear();
+            }
+            self.gi.last_active_nodes = 0;
+            self.gi.last_dirty_tris = 0;
+            return 0;
+        }
+
+        self.dyn_layer.reset_dirty();
+        let stamp = self.gi.next_stamp();
+        self.gi.inject_list.clear();
+        self.gi.hop1_list.clear();
+        self.gi.target_list.clear();
+        self.gi.work_nodes.clear();
+        self.gi.work_tris.clear();
+
+        // 1) Inject 1st-bounce colored energy (PureGraph: 0 BVH rays | Hybrid: exact BVH hits).
+        match self.gi_mode {
+            GiMode::PureGraph => {
+                if self.flashlight_on {
+                    inject_flashlight_pure_graph(
+                        &self.graph,
+                        &mut self.gi,
+                        &self.flashlight_profile,
+                        cam_pos,
+                        cam_fwd,
+                        stamp,
+                    );
+                }
+                for pl in &self.point_lights {
+                    inject_point_light_pure_graph(
+                        &self.graph,
+                        &mut self.dyn_layer,
+                        &mut self.gi,
+                        pl,
+                        stamp,
+                    );
+                }
+            }
+            GiMode::Hybrid => {
+                if self.flashlight_on {
+                    inject_flashlight_hybrid(
+                        &self.graph,
+                        &mut self.gi,
+                        render_tris,
+                        world_bvh,
+                        &self.bvh,
+                        &self.flashlight_profile,
+                        cam_pos,
+                        cam_fwd,
+                        stamp,
+                    );
+                }
+                for cached in &self.cached_points {
+                    for &(nid, rgb) in &cached.gi_hybrid_inject {
+                        self.gi.add_inject(nid, rgb, stamp);
+                    }
+                }
+            }
+            GiMode::Off => unreachable!(),
+        }
+
+        // 2) Batched 2-hop propagation over LightGraph CSR (linear in active edges, zero heap allocs).
+        let inject_len = self.gi.inject_list.len();
+        for idx in 0..inject_len {
+            let u = self.gi.inject_list[idx];
+            let ui = usize::from(u);
+            let e0 = self.gi.inject_rgb[ui];
+            self.gi.add_target(u, e0, stamp);
+
+            let range = self.graph.edge_range(u);
+            for edge_idx in range {
+                let v = self.graph.edge_dst[edge_idx];
+                let vi = usize::from(v);
+                let len = self.graph.edge_len[edge_idx];
+                let ew = self.graph.edge_weight[edge_idx];
+                let transfer = (0.48 * ew) / (1.0 + 0.22 * len * len);
+                let e1 = [e0[0] * transfer, e0[1] * transfer, e0[2] * transfer];
+                if e1[0].max(e1[1]).max(e1[2]) > 0.006 {
+                    let inv_len = if len > 1e-4 { 1.0 / len } else { 0.0 };
+                    let dir_uv = [
+                        (self.graph.pos_x[vi] - self.graph.pos_x[ui]) * inv_len,
+                        (self.graph.pos_y[vi] - self.graph.pos_y[ui]) * inv_len,
+                        (self.graph.pos_z[vi] - self.graph.pos_z[ui]) * inv_len,
+                    ];
+                    self.gi.add_hop1(v, e1, dir_uv, stamp);
+                }
+            }
+        }
+
+        let hop1_len = self.gi.hop1_list.len();
+        for idx in 0..hop1_len {
+            let v = self.gi.hop1_list[idx];
+            let vi = usize::from(v);
+            let e1 = self.gi.hop1_rgb[vi];
+            self.gi.add_target(v, e1, stamp);
+
+            let peak = e1[0].max(e1[1]).max(e1[2]);
+            if peak <= 0.018 {
+                continue;
+            }
+            let hd = self.gi.hop1_dir[vi];
+            let hd_len = (hd[0] * hd[0] + hd[1] * hd[1] + hd[2] * hd[2]).sqrt();
+            let in_dir = if hd_len > 1e-5 {
+                let inv = 1.0 / hd_len;
+                Some([hd[0] * inv, hd[1] * inv, hd[2] * inv])
+            } else {
+                None
+            };
+            let tint = self.gi.node_avg_albedo[vi];
+            let range = self.graph.edge_range(v);
+            for edge_idx in range {
+                let w = self.graph.edge_dst[edge_idx];
+                let wi = usize::from(w);
+                let len = self.graph.edge_len[edge_idx];
+                // Prevent hairpin U-turns around columns while keeping 90 deg corridor bounces.
+                if let Some(d_in) = in_dir
+                    && len > 1e-4
+                {
+                    let inv_len = 1.0 / len;
+                    let turn = ((self.graph.pos_x[wi] - self.graph.pos_x[vi]) * d_in[0]
+                        + (self.graph.pos_y[wi] - self.graph.pos_y[vi]) * d_in[1]
+                        + (self.graph.pos_z[wi] - self.graph.pos_z[vi]) * d_in[2])
+                        * inv_len;
+                    if turn < -0.10 {
+                        continue;
+                    }
+                }
+                let ew = self.graph.edge_weight[edge_idx];
+                let transfer2 = (0.28 * ew) / (1.0 + 0.32 * len * len);
+                let e2 = [
+                    e1[0] * tint[0] * transfer2,
+                    e1[1] * tint[1] * transfer2,
+                    e1[2] * tint[2] * transfer2,
+                ];
+                if e2[0].max(e2[1]).max(e2[2]) > 0.006 {
+                    self.gi.add_target(w, e2, stamp);
+                }
+            }
+        }
+
+        // 3) Temporal smoothing on union(previous active nodes, current target nodes).
+        let prev_len = self.gi.active_nodes.len();
+        for idx in 0..prev_len {
+            let nid = self.gi.active_nodes[idx];
+            let i = usize::from(nid);
+            if self.gi.work_stamp[i] != stamp {
+                self.gi.work_stamp[i] = stamp;
+                self.gi.work_nodes.push(nid);
+            }
+        }
+        let targ_len = self.gi.target_list.len();
+        for idx in 0..targ_len {
+            let nid = self.gi.target_list[idx];
+            let i = usize::from(nid);
+            if self.gi.work_stamp[i] != stamp {
+                self.gi.work_stamp[i] = stamp;
+                self.gi.work_nodes.push(nid);
+            }
+        }
+
+        self.gi.active_nodes.clear();
+        for &nid in &self.gi.work_nodes {
+            let i = usize::from(nid);
+            let tgt = if self.gi.target_stamp[i] == stamp {
+                self.gi.target_rgb[i]
+            } else {
+                [0.0; 3]
+            };
+            let mut nr = self.gi.smooth_r[i] + (tgt[0] - self.gi.smooth_r[i]) * GI_SMOOTH_ALPHA;
+            let mut ng = self.gi.smooth_g[i] + (tgt[1] - self.gi.smooth_g[i]) * GI_SMOOTH_ALPHA;
+            let mut nb = self.gi.smooth_b[i] + (tgt[2] - self.gi.smooth_b[i]) * GI_SMOOTH_ALPHA;
+            if nr.max(ng).max(nb) < 0.002 && tgt[0].max(tgt[1]).max(tgt[2]) == 0.0 {
+                nr = 0.0;
+                ng = 0.0;
+                nb = 0.0;
+            } else {
+                self.gi.active_nodes.push(nid);
+                self.dyn_layer.add_light_rgb(nid, nr, ng, nb);
+            }
+            self.gi.smooth_r[i] = nr;
+            self.gi.smooth_g[i] = ng;
+            self.gi.smooth_b[i] = nb;
+
+            for &tri_idx in self.gi.node_tri_map.tris_for_node(i) {
+                let ti = tri_idx as usize;
+                if self.gi.tri_flags[ti] == 0 {
+                    self.gi.tri_flags[ti] = 1;
+                    self.gi.work_tris.push(tri_idx);
+                }
+            }
+        }
+
+        // 4) Sparse normal-weighted Rule-4 projection onto touched world triangles (`tri.vlight`).
+        for &tri_idx in &self.gi.work_tris {
+            let ti = tri_idx as usize;
+            self.gi.tri_flags[ti] = 0;
+            let baked = &self.baked_tris[ti];
+            let tri = &mut render_tris[ti];
+            let n = tri.normal();
+            let verts = [tri.p0, tri.p1, tri.p2];
+            for (k, bv) in baked.iter().enumerate() {
+                let vp = verts[k];
+                let mut rgb = [0.0f32; 3];
+                for b_idx in 0..bv.binding.len() {
+                    let nid = usize::from(bv.binding.nodes[b_idx]);
+                    let nr = self.gi.smooth_r[nid];
+                    let ng = self.gi.smooth_g[nid];
+                    let nb = self.gi.smooth_b[nid];
+                    if nr <= 1e-5 && ng <= 1e-5 && nb <= 1e-5 {
+                        continue;
+                    }
+                    let dx = self.graph.pos_x[nid] - vp.x;
+                    let dy = self.graph.pos_y[nid] - vp.y;
+                    let dz = self.graph.pos_z[nid] - vp.z;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    let hemi = if d2 > 1e-6 {
+                        let cos_t = (dx * n.x + dy * n.y + dz * n.z) / d2.sqrt();
+                        ((cos_t - 0.04) * (1.0 / 0.96)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if hemi <= 0.0 {
+                        continue;
+                    }
+                    let w = bv.binding.weights[b_idx] * hemi;
+                    rgb[0] += nr * w;
+                    rgb[1] += ng * w;
+                    rgb[2] += nb * w;
+                }
+                if rgb[0] <= 1e-4 && rgb[1] <= 1e-4 && rgb[2] <= 1e-4 {
+                    tri.vlight[k] = [0, 0, 0];
+                } else {
+                    let comp = soft_compress_rgb(rgb, SOFT_THRESHOLD);
+                    tri.vlight[k] = [
+                        quantize_light_u8(comp[0]),
+                        quantize_light_u8(comp[1]),
+                        quantize_light_u8(comp[2]),
+                    ];
+                }
+            }
+        }
+
+        self.gi.last_active_nodes = self.gi.active_nodes.len();
+        self.gi.last_dirty_tris = self.gi.work_tris.len();
+        self.gi.last_active_nodes
+    }
+
     /// Runs once per frame BEFORE strip rasterization / SBS dispatch (zero heap allocations on steady frames).
     pub fn update_frame(
         &mut self,
@@ -656,6 +1529,13 @@ impl SceneLighting {
         self.sync_point_lights(render_tris, world_bvh);
 
         // Lightmapped scenes evaluate the flashlight analytically per 16 px span in `raster.rs`.
+        // `tri.vlight` carries reactive Global Illumination bounce on top of the static lightmap.
+        if self.lightmap.is_some() {
+            let active_gi = self.update_reactive_gi(render_tris, world_bvh, cam_pos, cam_fwd);
+            self.last_visited_nodes = active_gi + self.point_lights.len();
+            return self.last_visited_nodes;
+        }
+
         if !self.flashlight_on || self.lightmap.is_some() {
             let active_pts = self.point_lights.len();
             self.last_visited_nodes = active_pts;
@@ -921,7 +1801,6 @@ impl SceneLighting {
     /// (no discrete Voronoi anchor jumps as entities move along straight paths).
     fn sample_graph_probe(&self, pos: Vec3) -> ([f32; 3], Vec3, f32) {
         const PROBE_RADIUS: f32 = 7.0;
-        const PROBE_R2: f32 = PROBE_RADIUS * PROBE_RADIUS;
         const INV_PROBE_R: f32 = 1.0 / PROBE_RADIUS;
 
         let n = self.graph.num_nodes();
@@ -942,49 +1821,45 @@ impl SceneLighting {
         let mut all_l_dir = 0.0f32;
         let mut all_w = 0.0f32;
 
-        for i in 0..n {
-            let np = [
-                self.graph.pos_x[i],
-                self.graph.pos_y[i],
-                self.graph.pos_z[i],
-            ];
-            let dx = np[0] - pos.x;
-            let dy = np[1] - pos.y;
-            let dz = np[2] - pos.z;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 >= PROBE_R2 {
-                continue;
-            }
-            let u = 1.0 - d2.sqrt() * INV_PROBE_R;
-            let w = u * u;
-            let rgb = [
-                self.graph.l_fixed_r[i] + f32::from(self.dyn_layer.l_dyn_r[i]) * inv_dyn,
-                self.graph.l_fixed_g[i] + f32::from(self.dyn_layer.l_dyn_g[i]) * inv_dyn,
-                self.graph.l_fixed_b[i] + f32::from(self.dyn_layer.l_dyn_b[i]) * inv_dyn,
-            ];
-            let ld = self.graph.l_dir[i].max(0.0);
-            let dvec = Vec3::new(
-                self.graph.dir_x[i] * dir_sign,
-                self.graph.dir_y[i] * dir_sign,
-                self.graph.dir_z[i] * dir_sign,
-            ) * (ld * w);
+        self.gi
+            .node_grid
+            .for_each_in_radius(&self.graph, pos, PROBE_RADIUS, |nid, d2| {
+                let i = usize::from(nid);
+                let np = [
+                    self.graph.pos_x[i],
+                    self.graph.pos_y[i],
+                    self.graph.pos_z[i],
+                ];
+                let u = 1.0 - d2.sqrt() * INV_PROBE_R;
+                let w = u * u;
+                let rgb = [
+                    self.graph.l_fixed_r[i] + f32::from(self.dyn_layer.l_dyn_r[i]) * inv_dyn,
+                    self.graph.l_fixed_g[i] + f32::from(self.dyn_layer.l_dyn_g[i]) * inv_dyn,
+                    self.graph.l_fixed_b[i] + f32::from(self.dyn_layer.l_dyn_b[i]) * inv_dyn,
+                ];
+                let ld = self.graph.l_dir[i].max(0.0);
+                let dvec = Vec3::new(
+                    self.graph.dir_x[i] * dir_sign,
+                    self.graph.dir_y[i] * dir_sign,
+                    self.graph.dir_z[i] * dir_sign,
+                ) * (ld * w);
 
-            all_rgb[0] += rgb[0] * w;
-            all_rgb[1] += rgb[1] * w;
-            all_rgb[2] += rgb[2] * w;
-            all_dir = all_dir + dvec;
-            all_l_dir += ld * w;
-            all_w += w;
+                all_rgb[0] += rgb[0] * w;
+                all_rgb[1] += rgb[1] * w;
+                all_rgb[2] += rgb[2] * w;
+                all_dir = all_dir + dvec;
+                all_l_dir += ld * w;
+                all_w += w;
 
-            if self.bvh.has_line_of_sight(pos_arr, np) {
-                vis_rgb[0] += rgb[0] * w;
-                vis_rgb[1] += rgb[1] * w;
-                vis_rgb[2] += rgb[2] * w;
-                vis_dir = vis_dir + dvec;
-                vis_l_dir += ld * w;
-                vis_w += w;
-            }
-        }
+                if self.bvh.has_line_of_sight(pos_arr, np) {
+                    vis_rgb[0] += rgb[0] * w;
+                    vis_rgb[1] += rgb[1] * w;
+                    vis_rgb[2] += rgb[2] * w;
+                    vis_dir = vis_dir + dvec;
+                    vis_l_dir += ld * w;
+                    vis_w += w;
+                }
+            });
 
         if all_w <= 1e-6 {
             let i = usize::from(find_nearest_node(&self.graph, pos));
@@ -1341,6 +2216,536 @@ impl SceneLighting {
             }
         }
     }
+}
+
+fn compute_tri_albedos(tris: &[Tri], textures: &[Texture]) -> Vec<[f32; 3]> {
+    let tex_avgs: Vec<[f32; 3]> = textures.iter().map(avg_texture_rgb).collect();
+    tris.iter()
+        .map(|t| {
+            if t.tex_id != NO_TEX && t.tex_id != SKY_TEX && (t.tex_id as usize) < tex_avgs.len() {
+                tex_avgs[t.tex_id as usize]
+            } else {
+                [
+                    f32::from(t.color[0]) * (1.0 / 255.0),
+                    f32::from(t.color[1]) * (1.0 / 255.0),
+                    f32::from(t.color[2]) * (1.0 / 255.0),
+                ]
+            }
+        })
+        .collect()
+}
+
+/// Populates visibility-masked Rule-4 `VertexBinding`s across `baked_tris` (deduplicated & parallel).
+fn populate_vertex_bindings(
+    graph: &LightGraph,
+    bvh: &Bvh,
+    render_tris: &[Tri],
+    tri_uvert: &[[u32; 3]],
+    uvert_count: usize,
+    baked_tris: &mut [[BakedVertex; 3]],
+) {
+    if graph.num_nodes() == 0 || uvert_count == 0 {
+        return;
+    }
+    let mut uvert_inputs: Vec<Option<([f32; 3], [f32; 3])>> = vec![None; uvert_count];
+    for (tri, ids) in render_tris.iter().zip(tri_uvert.iter()) {
+        if tri.tex_id == SKY_TEX
+            || tri.mat_flags.contains(MaterialFlags::UNLIT)
+            || tri.mat_flags.contains(MaterialFlags::ADDITIVE)
+        {
+            continue;
+        }
+        let n = tri.normal();
+        let nv = [n.x, n.y, n.z];
+        for (p, &uid) in [tri.p0, tri.p1, tri.p2].into_iter().zip(ids.iter()) {
+            let slot = &mut uvert_inputs[uid as usize];
+            if slot.is_none() {
+                *slot = Some(([p.x, p.y, p.z], nv));
+            }
+        }
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let bindings: Vec<VertexBinding> = if num_threads <= 1 || uvert_count < 64 {
+        uvert_inputs
+            .iter()
+            .map(|entry| match *entry {
+                Some((pos, norm)) => compute_vertex_binding(graph, bvh, pos, norm, DEFAULT_RAY_BIAS),
+                None => VertexBinding::EMPTY,
+            })
+            .collect()
+    } else {
+        let mut out = vec![VertexBinding::EMPTY; uvert_count];
+        let chunk_size = uvert_count.div_ceil(num_threads);
+        std::thread::scope(|s| {
+            let mut in_rem = uvert_inputs.as_slice();
+            let mut out_rem = out.as_mut_slice();
+            for _ in 0..num_threads {
+                if out_rem.is_empty() {
+                    break;
+                }
+                let take = chunk_size.min(out_rem.len());
+                let (in_chunk, in_next) = in_rem.split_at(take);
+                let (out_chunk, out_next) = out_rem.split_at_mut(take);
+                in_rem = in_next;
+                out_rem = out_next;
+                s.spawn(move || {
+                    for (inp, dst) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                        if let Some((pos, norm)) = *inp {
+                            *dst = compute_vertex_binding(graph, bvh, pos, norm, DEFAULT_RAY_BIAS);
+                        }
+                    }
+                });
+            }
+        });
+        out
+    };
+
+    for ((tri, ids), baked) in render_tris
+        .iter()
+        .zip(tri_uvert.iter())
+        .zip(baked_tris.iter_mut())
+    {
+        if tri.tex_id == SKY_TEX
+            || tri.mat_flags.contains(MaterialFlags::UNLIT)
+            || tri.mat_flags.contains(MaterialFlags::ADDITIVE)
+        {
+            continue;
+        }
+        for k in 0..3 {
+            baked[k].binding = bindings[ids[k] as usize];
+        }
+    }
+}
+
+/// Precomputes the 6-face geometric/albedo environment signature per `LightGraph` node.
+pub fn build_graph_env(
+    graph: &LightGraph,
+    render_tris: &[Tri],
+    world_bvh: &sliver_math::Bvh,
+    tri_albedo: &[[f32; 3]],
+) -> GraphEnv {
+    let n = graph.num_nodes();
+    let mut env = GraphEnv::empty(n);
+    if n == 0 || render_tris.is_empty() {
+        return env;
+    }
+
+    let tangent_pairs: [(Vec3, Vec3); 6] = [
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+    ];
+
+    for i in 0..n {
+        let orig = Vec3::new(graph.pos_x[i], graph.pos_y[i], graph.pos_z[i]);
+        for f in 0..6 {
+            let axis = CARDINAL_DIRS[f];
+            let (t1, t2) = tangent_pairs[f];
+            let rays = [
+                axis,
+                (axis + t1 * 0.36).normalize(),
+                (axis - t1 * 0.36).normalize(),
+                (axis + t2 * 0.36).normalize(),
+                (axis - t2 * 0.36).normalize(),
+            ];
+            let mut min_t = ENV_MAX_DIST;
+            let mut hit_any = false;
+            let mut col_sum = [0.0f32; 3];
+            let mut w_sum = 0.0f32;
+
+            for ray_dir in rays {
+                if let Some((tri_idx, hit)) =
+                    raycast::raycast_bvh(world_bvh, render_tris, orig, ray_dir, ENV_MAX_DIST)
+                {
+                    let tri = &render_tris[tri_idx];
+                    if tri.tex_id == SKY_TEX
+                        || tri.mat_flags.contains(MaterialFlags::TRANSLUCENT)
+                        || tri.mat_flags.contains(MaterialFlags::ADDITIVE)
+                    {
+                        continue;
+                    }
+                    hit_any = true;
+                    min_t = min_t.min(hit.t);
+                    let w = 1.0 / (hit.t + 0.35);
+                    let alb = tri_albedo[tri_idx];
+                    col_sum[0] += alb[0] * w;
+                    col_sum[1] += alb[1] * w;
+                    col_sum[2] += alb[2] * w;
+                    w_sum += w;
+                }
+            }
+
+            if hit_any && w_sum > 0.0 {
+                let inv = 1.0 / w_sum;
+                env.face_albedo[i][f] = [
+                    (col_sum[0] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (col_sum[1] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (col_sum[2] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+                ];
+                env.face_dist[i][f] =
+                    ((min_t / ENV_MAX_DIST) * 254.0).round().clamp(0.0, 254.0) as u8;
+            }
+        }
+    }
+    env
+}
+
+#[inline]
+fn flashlight_bounce_rgb(prof: &LightProfile, dist: f32, albedo: [f32; 3], weight: f32) -> [f32; 3] {
+    let inv_span = 1.0 / (1.0 - prof.f_range).max(1e-4);
+    let raw = 1.0 / (1.0 + prof.falloff_k * dist * dist);
+    let atten = ((raw - prof.f_range) * inv_span).clamp(0.0, 1.0);
+    let s = prof.intensity * atten * GI_FLASHLIGHT_GAIN * weight;
+    [
+        prof.color[0] * albedo[0] * s,
+        prof.color[1] * albedo[1] * s,
+        prof.color[2] * albedo[2] * s,
+    ]
+}
+
+#[inline]
+fn sample_env_albedo_along(env: &GraphEnv, node: usize, dir: Vec3) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let mut w_sum = 0.0f32;
+    for (f, &axis) in CARDINAL_DIRS.iter().enumerate() {
+        let align = dir.dot(axis);
+        if align > 0.12 && env.face_dist[node][f] < ENV_OPEN_DIST {
+            let w = align / (env.face_dist_m(node, f) + 0.35);
+            let c = env.face_albedo_f32(node, f);
+            sum[0] += c[0] * w;
+            sum[1] += c[1] * w;
+            sum[2] += c[2] * w;
+            w_sum += w;
+        }
+    }
+    if w_sum > 1e-5 {
+        let inv = 1.0 / w_sum;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    } else {
+        [0.45, 0.45, 0.45]
+    }
+}
+
+/// Pure-graph wall check: returns `true` if `node`'s 6-face distance shows a wall closer than `target`.
+#[inline]
+fn env_blocks_target(env: &GraphEnv, node: usize, npos: Vec3, target: Vec3) -> bool {
+    let delta = target - npos;
+    let dist = delta.len();
+    if dist <= 0.25 {
+        return false;
+    }
+    let dir = delta * (1.0 / dist);
+    for (f, &axis) in CARDINAL_DIRS.iter().enumerate() {
+        let align = dir.dot(axis);
+        if align > 0.70 && env.face_dist[node][f] < ENV_OPEN_DIST {
+            let fd = env.face_dist_m(node, f);
+            if fd + 0.15 < dist * align {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure-graph flashlight bounce injector (0 BVH raycasts): marches `NodeGrid` using
+/// 6-face wall distances and graph topology (`has_edge`) to detect hits.
+fn inject_flashlight_pure_graph(
+    graph: &LightGraph,
+    gi: &mut ReactiveGiState,
+    prof: &LightProfile,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    stamp: u32,
+) {
+    const STEP_M: f32 = 0.65;
+    let mut prev_node = gi.node_grid.query_nearest(graph, cam_pos, 3.2).map(|(n, _)| n);
+    let mut t = 0.45f32;
+
+    while t <= prof.range {
+        let p = cam_pos + cam_fwd * t;
+        let Some((nid, _)) = gi.node_grid.query_nearest(graph, p, 2.8) else {
+            if let Some(pn) = prev_node {
+                let alb = sample_env_albedo_along(&gi.env, usize::from(pn), cam_fwd);
+                gi.add_inject(pn, flashlight_bounce_rgb(prof, t, alb, 1.0), stamp);
+            }
+            break;
+        };
+
+        if let Some(pn) = prev_node
+            && pn != nid
+            && !graph.has_edge(pn, nid)
+        {
+            let hit_t = (t - STEP_M * 0.5).max(0.4);
+            let alb = sample_env_albedo_along(&gi.env, usize::from(pn), cam_fwd);
+            gi.add_inject(pn, flashlight_bounce_rgb(prof, hit_t, alb, 1.0), stamp);
+            break;
+        }
+
+        let ni = usize::from(nid);
+        let npos = Vec3::new(graph.pos_x[ni], graph.pos_y[ni], graph.pos_z[ni]);
+        let mut best_rem = f32::INFINITY;
+        for (f, &axis) in CARDINAL_DIRS.iter().enumerate() {
+            let dot_f = cam_fwd.dot(axis);
+            if dot_f > 0.25 && gi.env.face_dist[ni][f] < ENV_OPEN_DIST {
+                let fd = gi.env.face_dist_m(ni, f);
+                let wall_along_f = (npos - p).dot(axis) + fd;
+                let rem_ray = wall_along_f / dot_f;
+                if (-0.9..=STEP_M * 0.85).contains(&rem_ray) {
+                    best_rem = best_rem.min(rem_ray.max(0.0));
+                }
+            }
+        }
+
+        if best_rem.is_finite() {
+            let hit_t = (t + best_rem).clamp(0.4, prof.range);
+            let alb = sample_env_albedo_along(&gi.env, ni, cam_fwd);
+            gi.add_inject(nid, flashlight_bounce_rgb(prof, hit_t, alb, 1.0), stamp);
+            break;
+        }
+
+        prev_node = Some(nid);
+        t += STEP_M;
+    }
+}
+
+/// Pure-graph point-light bounce injector (0 BVH raycasts): tiny stack BFS over `LightGraph`
+/// edges reflecting light against nearby 6-face walls.
+fn inject_point_light_pure_graph(
+    graph: &LightGraph,
+    dyn_layer: &mut DynamicLayer,
+    gi: &mut ReactiveGiState,
+    pl: &DynamicPointLight,
+    stamp: u32,
+) {
+    if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+        return;
+    }
+    let search_r = pl.range.min(4.0);
+    let mut best_clear: Option<(u16, f32)> = None;
+    let mut best_any: Option<(u16, f32)> = None;
+    gi.node_grid.for_each_in_radius(graph, pl.pos, search_r, |nid, d2| {
+        if best_any.is_none_or(|(_, bd2)| d2 < bd2) {
+            best_any = Some((nid, d2));
+        }
+        let ni = usize::from(nid);
+        let npos = Vec3::new(graph.pos_x[ni], graph.pos_y[ni], graph.pos_z[ni]);
+        if best_clear.is_none_or(|(_, bd2)| d2 < bd2)
+            && !env_blocks_target(&gi.env, ni, npos, pl.pos)
+        {
+            best_clear = Some((nid, d2));
+        }
+    });
+    let Some((anchor, d2)) = best_clear.or(best_any) else {
+        return;
+    };
+    let init_dist = d2.sqrt();
+    if init_dist >= pl.range {
+        return;
+    }
+
+    const CAP: usize = 24;
+    let mut queue = [(0u16, 0.0f32, 0.0f32, 0u8); CAP];
+    let (mut head, mut tail) = (0usize, 1usize);
+    queue[0] = (anchor, init_dist, 1.0, 0);
+    dyn_layer.begin_bfs();
+    dyn_layer.try_mark_visited(anchor);
+
+    while head < tail {
+        let (nid, dist, trans, depth) = queue[head];
+        head += 1;
+
+        let ni = usize::from(nid);
+        let lin = (1.0 - dist / pl.range).clamp(0.0, 1.0);
+        let direct = pl.intensity * (lin * lin) * trans;
+        if direct > 0.01 {
+            let npos = Vec3::new(graph.pos_x[ni], graph.pos_y[ni], graph.pos_z[ni]);
+            let delta = npos - pl.pos;
+            let dl = delta.len();
+            let to_node = if dl > 0.25 {
+                delta * (1.0 / dl)
+            } else {
+                Vec3::ZERO
+            };
+            let mut bounce = [0.0f32; 3];
+            let mut w_sum = 0.0f32;
+            for (f, &axis) in CARDINAL_DIRS.iter().enumerate() {
+                if gi.env.face_dist[ni][f] < ENV_OPEN_DIST {
+                    let fd = gi.env.face_dist_m(ni, f);
+                    if fd < 2.6 {
+                        let prox = 1.0 - fd * (1.0 / 2.6);
+                        let align = if dl > 0.25 {
+                            to_node.dot(axis).max(0.18)
+                        } else {
+                            0.65
+                        };
+                        let w = prox * align;
+                        let c = gi.env.face_albedo_f32(ni, f);
+                        bounce[0] += c[0] * w;
+                        bounce[1] += c[1] * w;
+                        bounce[2] += c[2] * w;
+                        w_sum += w;
+                    }
+                }
+            }
+            if w_sum > 1e-4 {
+                let norm = (w_sum.min(1.5) / w_sum) * direct * GI_POINT_GAIN;
+                gi.add_inject(
+                    nid,
+                    [
+                        pl.color[0] * bounce[0] * norm,
+                        pl.color[1] * bounce[1] * norm,
+                        pl.color[2] * bounce[2] * norm,
+                    ],
+                    stamp,
+                );
+            }
+        }
+
+        if depth >= 2 || tail >= CAP {
+            continue;
+        }
+        for edge_idx in graph.edge_range(nid) {
+            if tail >= CAP {
+                break;
+            }
+            let dst = graph.edge_dst[edge_idx];
+            let next_dist = dist + graph.edge_len[edge_idx];
+            let next_trans = trans * graph.edge_weight[edge_idx];
+            if next_dist < pl.range && next_trans > 0.05 && dyn_layer.try_mark_visited(dst) {
+                queue[tail] = (dst, next_dist, next_trans, depth + 1);
+                tail += 1;
+            }
+        }
+    }
+}
+
+/// Hybrid flashlight bounce injector: 5 exact BVH rays feeding the shared `LightGraph` propagator.
+#[allow(clippy::too_many_arguments)]
+fn inject_flashlight_hybrid(
+    graph: &LightGraph,
+    gi: &mut ReactiveGiState,
+    render_tris: &[Tri],
+    world_bvh: &sliver_math::Bvh,
+    bvh: &Bvh,
+    prof: &LightProfile,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    stamp: u32,
+) {
+    let raw_r = cam_fwd.cross(Vec3::new(0.0, 1.0, 0.0));
+    let right = if raw_r.len() > 1e-4 {
+        raw_r.normalize()
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let up = right.cross(cam_fwd).normalize();
+    let spread = 0.14f32;
+    let rays = [
+        (cam_fwd, 0.36f32),
+        ((cam_fwd + right * spread).normalize(), 0.16),
+        ((cam_fwd - right * spread).normalize(), 0.16),
+        ((cam_fwd + up * spread).normalize(), 0.16),
+        ((cam_fwd - up * spread).normalize(), 0.16),
+    ];
+
+    for (dir, weight) in rays {
+        if let Some((tri_idx, hit)) =
+            raycast::raycast_bvh(world_bvh, render_tris, cam_pos, dir, prof.range)
+        {
+            let tri = &render_tris[tri_idx];
+            if tri.tex_id == SKY_TEX
+                || tri.mat_flags.contains(MaterialFlags::TRANSLUCENT)
+                || tri.mat_flags.contains(MaterialFlags::ADDITIVE)
+            {
+                continue;
+            }
+            let n = tri.normal();
+            let ndl = (-n.dot(dir)).clamp(0.15, 1.0);
+            let hit_p = cam_pos + dir * hit.t + n * 0.10;
+            if let Some((nid, _)) =
+                gi.node_grid.query_nearest_visible(graph, bvh, hit_p, Some(n), 3.2)
+            {
+                let alb = gi.tri_albedo[tri_idx];
+                gi.add_inject(nid, flashlight_bounce_rgb(prof, hit.t, alb, weight * ndl), stamp);
+            }
+        }
+    }
+}
+
+/// Precomputes 14 exact BVH wall-bounce injections for a stationary point light in `Hybrid` mode.
+#[allow(clippy::too_many_arguments)]
+fn sample_point_light_hybrid_bounce(
+    pl: &DynamicPointLight,
+    render_tris: &[Tri],
+    world_bvh: &sliver_math::Bvh,
+    bvh: &Bvh,
+    tri_albedo: &[[f32; 3]],
+    graph: &LightGraph,
+    node_grid: &NodeGrid,
+) -> Vec<(u16, [f32; 3])> {
+    if pl.range <= 0.0 || pl.intensity <= 1e-4 {
+        return Vec::new();
+    }
+    const D: f32 = 0.577_350_26;
+    let dirs = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(D, D, D),
+        Vec3::new(-D, D, D),
+        Vec3::new(D, -D, D),
+        Vec3::new(-D, -D, D),
+        Vec3::new(D, D, -D),
+        Vec3::new(-D, D, -D),
+        Vec3::new(D, -D, -D),
+        Vec3::new(-D, -D, -D),
+    ];
+    let mut acc: HashMap<u16, [f32; 3]> = HashMap::new();
+    let ray_weight = 1.0 / (dirs.len() as f32 * 0.25);
+
+    for dir in dirs {
+        if let Some((tri_idx, hit)) =
+            raycast::raycast_bvh(world_bvh, render_tris, pl.pos, dir, pl.range)
+        {
+            let tri = &render_tris[tri_idx];
+            if tri.tex_id == SKY_TEX
+                || tri.mat_flags.contains(MaterialFlags::TRANSLUCENT)
+                || tri.mat_flags.contains(MaterialFlags::ADDITIVE)
+            {
+                continue;
+            }
+            let n = tri.normal();
+            let ndl = (-n.dot(dir)).clamp(0.15, 1.0);
+            let lin = (1.0 - hit.t / pl.range).clamp(0.0, 1.0);
+            let s = pl.intensity * (lin * lin) * ndl * GI_POINT_GAIN * ray_weight;
+            if s <= 0.005 {
+                continue;
+            }
+            let hit_p = pl.pos + dir * hit.t + n * 0.10;
+            if let Some((nid, _)) =
+                node_grid.query_nearest_visible(graph, bvh, hit_p, Some(n), 3.2)
+            {
+                let alb = tri_albedo[tri_idx];
+                let entry = acc.entry(nid).or_insert([0.0; 3]);
+                entry[0] += pl.color[0] * alb[0] * s;
+                entry[1] += pl.color[1] * alb[1] * s;
+                entry[2] += pl.color[2] * alb[2] * s;
+            }
+        }
+    }
+    let mut out: Vec<(u16, [f32; 3])> = acc.into_iter().collect();
+    out.sort_unstable_by_key(|&(nid, _)| nid);
+    out
 }
 
 struct TriChart {
@@ -2491,5 +3896,61 @@ mod tests {
             );
             prev_x = center.x;
         }
+    }
+
+    #[test]
+    fn reactive_gi_pure_and_hybrid_bleed_color_and_restore_cleanly() {
+        let raw = build_demo_room();
+        let (lights, seeds) = demo_room_lights();
+        let (mut render_tris, mut state) =
+            SceneLighting::bake(&raw, &[], &lights, &seeds, 0.05, 2.0, false);
+        let world_bvh = crate::raycast::build_scene_bvh(&render_tris);
+        assert!(
+            state
+                .gi
+                .env
+                .face_dist
+                .iter()
+                .any(|d| d.iter().any(|&v| v < ENV_OPEN_DIST)),
+            "GraphEnv should detect surrounding room walls"
+        );
+
+        let cam_pos = Vec3::new(0.0, 1.5, 3.0);
+        let cam_fwd = Vec3::new(0.0, 0.0, -1.0);
+        state.flashlight_on = true;
+
+        // 1) PureGraph mode (0 BVH raycasts) should inject additive bounce into tri.vlight.
+        state.gi_mode = GiMode::PureGraph;
+        for _ in 0..4 {
+            state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+        }
+        let pure_sum: u64 = render_tris
+            .iter()
+            .flat_map(|t| t.vlight.iter())
+            .map(|c| u64::from(c[0]) + u64::from(c[1]) + u64::from(c[2]))
+            .sum();
+        assert!(pure_sum > 0, "PureGraph GI should brighten nearby surfaces");
+
+        // 2) Hybrid mode (exact BVH hits -> same LightGraph propagator) should also brighten surfaces.
+        state.gi_mode = GiMode::Hybrid;
+        for _ in 0..4 {
+            state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+        }
+        let hybrid_sum: u64 = render_tris
+            .iter()
+            .flat_map(|t| t.vlight.iter())
+            .map(|c| u64::from(c[0]) + u64::from(c[1]) + u64::from(c[2]))
+            .sum();
+        assert!(hybrid_sum > 0, "Hybrid GI should brighten nearby surfaces");
+
+        // 3) Turning GI off must cleanly zero out all additive tri.vlight values.
+        state.gi_mode = GiMode::Off;
+        state.update_frame(&mut render_tris, &world_bvh, cam_pos, cam_fwd);
+        let off_sum: u64 = render_tris
+            .iter()
+            .flat_map(|t| t.vlight.iter())
+            .map(|c| u64::from(c[0]) + u64::from(c[1]) + u64::from(c[2]))
+            .sum();
+        assert_eq!(off_sum, 0, "GiMode::Off must restore zero additive vlight");
     }
 }
