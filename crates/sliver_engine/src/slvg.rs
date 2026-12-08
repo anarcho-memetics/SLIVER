@@ -626,7 +626,9 @@ fn decode_graph_env(bytes: &[u8], expected_nodes: usize) -> Result<GraphEnv, Slv
     let mut r = SlvgReader::new(bytes);
     let count = r.read_u32()? as usize;
     if count != expected_nodes {
-        return Err(SlvgError::InvalidData("GENV node count does not match LGPH"));
+        return Err(SlvgError::InvalidData(
+            "GENV node count does not match LGPH",
+        ));
     }
     let byte_len = count.checked_mul(24).ok_or(SlvgError::UnexpectedEof)?;
     let raw = r.read_exact(byte_len)?;

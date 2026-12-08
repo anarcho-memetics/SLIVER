@@ -1,4 +1,6 @@
-use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
+use crate::raster::{
+    Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+};
 use crate::scene::{Skybox3D, Texture, Tri};
 use sliver_baker::lightmap::LightmapAtlas;
 use sliver_baker::pvs::PvsData;
@@ -60,6 +62,8 @@ pub struct StereoScene<'a> {
     pub world_tris: &'a [Tri],
     pub world_bvh: Option<&'a Bvh>,
     pub extra_tris: &'a [Tri],
+    pub extra_point_lights: &'a [PointLightSpec],
+    pub extra_tri_light_masks: Option<&'a [u32]>,
     pub shadow_decals: &'a [ShadowDecal],
     pub textures: &'a [Texture],
     pub skybox: Option<&'a Skybox3D>,
@@ -186,8 +190,14 @@ impl StereoRenderer {
                 eye_fb.draw_shadow_decals(scene.shadow_decals, &eye_cam, scene.cfg);
             }
             if !scene.extra_tris.is_empty() {
-                total_drawn +=
-                    eye_fb.draw_triangles(scene.extra_tris, scene.textures, &eye_cam, scene.cfg);
+                total_drawn += eye_fb.draw_triangles_with_point_lights(
+                    scene.extra_tris,
+                    scene.textures,
+                    &eye_cam,
+                    scene.cfg,
+                    scene.extra_point_lights,
+                    scene.extra_tri_light_masks,
+                );
             }
 
             let dst_x0 = eye_idx * eye_w;
@@ -381,6 +391,8 @@ mod tests {
                 world_tris: &tris,
                 world_bvh: None,
                 extra_tris: &[],
+                extra_point_lights: &[],
+                extra_tri_light_masks: None,
                 shadow_decals: &[],
                 textures: &[],
                 skybox: None,
@@ -427,6 +439,8 @@ mod tests {
                 world_tris: &tris,
                 world_bvh: None,
                 extra_tris: &[],
+                extra_point_lights: &[],
+                extra_tri_light_masks: None,
                 shadow_decals: &[],
                 textures: &[],
                 skybox: None,

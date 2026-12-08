@@ -142,8 +142,18 @@ impl Skybox3D {
         let zenith = Vec3::new(0.0, R, 0.0);
         let nadir = Vec3::new(0.0, -R, 0.0);
         for s in 0..SEGS {
-            push_unlit(ring_pt(s, rings[4].0), ring_pt(s + 1, rings[4].0), zenith, [10, 14, 34]);
-            push_unlit(ring_pt(s + 1, rings[0].0), ring_pt(s, rings[0].0), nadir, [14, 16, 26]);
+            push_unlit(
+                ring_pt(s, rings[4].0),
+                ring_pt(s + 1, rings[4].0),
+                zenith,
+                [10, 14, 34],
+            );
+            push_unlit(
+                ring_pt(s + 1, rings[0].0),
+                ring_pt(s, rings[0].0),
+                nadir,
+                [14, 16, 26],
+            );
         }
 
         // 2) Distant mountain ridge silhouette ring.
@@ -153,7 +163,8 @@ impl Skybox3D {
             let a0 = s as f32 * (std::f32::consts::TAU / M_SEGS as f32);
             let a1 = (s + 1) as f32 * (std::f32::consts::TAU / M_SEGS as f32);
             let am = 0.5 * (a0 + a1);
-            let peak_h = 3.2 + 3.4 * ((s as f32 * 1.73).sin().abs()) + 1.4 * ((s as f32 * 3.1).cos().abs());
+            let peak_h =
+                3.2 + 3.4 * ((s as f32 * 1.73).sin().abs()) + 1.4 * ((s as f32 * 3.1).cos().abs());
             let p0 = Vec3::new(MR * a0.cos(), -5.0, MR * a0.sin());
             let p1 = Vec3::new(MR * a1.cos(), -5.0, MR * a1.sin());
             let pk = Vec3::new(MR * am.cos(), peak_h, MR * am.sin());
@@ -214,7 +225,6 @@ impl Skybox3D {
         }
     }
 }
-
 
 #[derive(Clone, Debug)]
 pub struct MipLevel {

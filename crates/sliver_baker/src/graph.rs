@@ -67,7 +67,7 @@ impl LightGraph {
         if a == b {
             return true;
         }
-       let ra = &self.edge_dst[self.edge_range(a)];
+        let ra = &self.edge_dst[self.edge_range(a)];
         if ra.contains(&b) {
             return true;
         }

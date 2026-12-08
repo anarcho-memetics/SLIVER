@@ -750,8 +750,13 @@ mod tests {
             },
         };
         let cfg = BakeConfig::default();
-        let indirect =
-            bake_graph_static(&mut graph, &bvh, std::slice::from_ref(&lamp), &[[0.5; 3]], cfg);
+        let indirect = bake_graph_static(
+            &mut graph,
+            &bvh,
+            std::slice::from_ref(&lamp),
+            &[[0.5; 3]],
+            cfg,
+        );
         let atlas = bake_lightmap_atlas(
             &floor,
             &graph,

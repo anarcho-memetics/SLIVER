@@ -1237,9 +1237,7 @@ impl PvsBvh {
                 let start = node.first_or_left as usize;
                 let end = start + node.count as usize;
                 for t in &self.tris[start..end] {
-                    if t.is_occluder
-                        && ray_tri_front(orig, dir, t, t_min, t_max).is_some()
-                    {
+                    if t.is_occluder && ray_tri_front(orig, dir, t, t_min, t_max).is_some() {
                         return true;
                     }
                 }

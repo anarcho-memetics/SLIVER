@@ -3,7 +3,9 @@ use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWor
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::obj;
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::raster::{Camera, FlashlightSpec, Framebuffer, RenderConfig, ShadowDecal};
+use crate::raster::{
+    Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+};
 use crate::raycast;
 use crate::scene::{
     Material, Skybox3D, Texture, Tri, build_demo_room, build_playground, tag_slivers,
@@ -164,6 +166,8 @@ pub struct Engine {
     pub entities: EntityWorld,
     dynamic_tris: Vec<Tri>,
     dynamic_spans: Vec<EntityDrawSpan>,
+    dynamic_point_lights: Vec<PointLightSpec>,
+    dynamic_tri_light_masks: Vec<u32>,
     shadow_decals: Vec<ShadowDecal>,
     solid_entity_tris: Vec<Tri>,
     solid_entity_spans: Vec<(usize, usize, usize)>,
@@ -213,7 +217,7 @@ impl Engine {
     pub fn from_baked(width: usize, height: usize, scene: BakedScene) -> Self {
         let collision_tris = scene.collision_tris;
         let mut world_tris = scene.world_tris;
-        let lighting = scene.lighting;
+        let mut lighting = scene.lighting;
         let pvs = scene.pvs;
         let pvs_enabled = pvs.is_some();
 
@@ -255,6 +259,9 @@ impl Engine {
         } else {
             populate_default_entities(&mut entities, scene.is_external_map, false);
         }
+        if let Some(l) = lighting.as_mut() {
+            l.bind_doors(&entities);
+        }
 
         Self {
             collision_tris,
@@ -266,6 +273,8 @@ impl Engine {
             entities,
             dynamic_tris: Vec::with_capacity(256),
             dynamic_spans: Vec::with_capacity(32),
+            dynamic_point_lights: Vec::with_capacity(16),
+            dynamic_tri_light_masks: Vec::with_capacity(256),
             shadow_decals: Vec::with_capacity(16),
             solid_entity_tris: Vec::with_capacity(128),
             solid_entity_spans: Vec::with_capacity(16),
@@ -361,7 +370,7 @@ impl Engine {
             (build_demo_room(), demo_room_lights(), 2.0)
         };
         self.collision_tris = raw_tris;
-        let (baked_tris, lighting) = SceneLighting::bake(
+        let (baked_tris, mut lighting) = SceneLighting::bake(
             &self.collision_tris,
             &self.world_textures,
             &lights,
@@ -371,7 +380,6 @@ impl Engine {
             false,
         );
         self.world_tris = baked_tris;
-        self.lighting = Some(lighting);
         self.pvs = None;
         self.pvs_enabled = false;
         self.skybox = if self.in_playground {
@@ -380,6 +388,8 @@ impl Engine {
             None
         };
         populate_default_entities(&mut self.entities, false, self.in_playground);
+        lighting.bind_doors(&self.entities);
+        self.lighting = Some(lighting);
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
@@ -741,6 +751,7 @@ impl Engine {
         if self.cfg.vertex_lighting
             && let Some(l) = self.lighting.as_mut()
         {
+            l.sync_door_valves(&self.entities);
             l.update_frame(
                 &mut self.world_tris,
                 &self.world_bvh,
@@ -764,15 +775,29 @@ impl Engine {
             &mut self.dynamic_tris,
             &mut self.dynamic_spans,
         );
+        self.dynamic_point_lights.clear();
+        self.dynamic_tri_light_masks.clear();
+        let use_span_point_lights = self.cfg.vertex_lighting
+            && self.lighting.as_ref().is_some_and(|l| l.lightmap.is_some());
         if self.cfg.vertex_lighting
             && let Some(l) = self.lighting.as_mut()
         {
+            if use_span_point_lights {
+                l.collect_dynamic_point_lights(
+                    &self.dynamic_tris,
+                    &self.dynamic_spans,
+                    render_cam.pos,
+                    &mut self.dynamic_point_lights,
+                    &mut self.dynamic_tri_light_masks,
+                );
+            }
             for span in &self.dynamic_spans {
-                l.shade_dynamic_tris(
+                l.shade_dynamic_tris_mode(
                     &mut self.dynamic_tris[span.start..span.end],
                     span.center,
                     render_cam.pos,
                     cam_fwd,
+                    !use_span_point_lights,
                 );
             }
         }
@@ -814,6 +839,9 @@ impl Engine {
                     world_tris: &self.world_tris,
                     world_bvh: Some(&self.world_bvh),
                     extra_tris,
+                    extra_point_lights: &self.dynamic_point_lights,
+                    extra_tri_light_masks: (!self.dynamic_point_lights.is_empty())
+                        .then_some(self.dynamic_tri_light_masks.as_slice()),
                     shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     skybox: self.skybox.as_ref(),
@@ -869,11 +897,14 @@ impl Engine {
                     .draw_shadow_decals(&self.shadow_decals, &render_cam, &self.cfg);
             }
             if !extra_tris.is_empty() {
-                drawn += self.fb.draw_triangles(
+                drawn += self.fb.draw_triangles_with_point_lights(
                     extra_tris,
                     &self.world_textures,
                     &render_cam,
                     &self.cfg,
+                    &self.dynamic_point_lights,
+                    (!self.dynamic_point_lights.is_empty())
+                        .then_some(self.dynamic_tri_light_masks.as_slice()),
                 );
             }
             (clear_ms, t_rast.elapsed().as_secs_f32() * 1000.0, drawn)

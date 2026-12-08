@@ -75,12 +75,16 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[inline]
 fn near_wall_horiz(bvh: &Bvh, p: [f32; 3], max_dist: f32) -> bool {
-    HORIZ_CARDINALS.iter().any(|&d| bvh.any_hit(p, d, 1e-4, max_dist))
+    HORIZ_CARDINALS
+        .iter()
+        .any(|&d| bvh.any_hit(p, d, 1e-4, max_dist))
 }
 
 #[inline]
 fn has_clearance(bvh: &Bvh, p: [f32; 3], clearance: f32) -> bool {
-    !ALL_CARDINALS.iter().any(|&d| bvh.any_hit(p, d, 1e-4, clearance))
+    !ALL_CARDINALS
+        .iter()
+        .any(|&d| bvh.any_hit(p, d, 1e-4, clearance))
 }
 
 fn has_visible_nearby_node(

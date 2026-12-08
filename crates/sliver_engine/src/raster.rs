@@ -1,9 +1,9 @@
 use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Texture, Tri};
-use rayon::prelude::*;
 use sliver_baker::gouraud::{LightStepper16, RgbLightFp16, modulate_xrgb8888};
 use sliver_baker::lightmap::LightmapAtlas;
 use sliver_baker::pvs::PvsData;
 use sliver_math::{Bvh, Frustum, Vec3};
+use std::sync::Mutex;
 use std::thread;
 
 /// Perspective-correct texture span length in pixels (Quake-style 16 px subdivision).
@@ -12,7 +12,7 @@ const INV_SPAN_SIZE: f32 = 1.0 / SPAN_SIZE as f32;
 /// Minimum projected triangle count before waking worker bands.
 const MT_TRI_THRESHOLD: usize = 16;
 /// Cap total threads (main + persistent workers) to keep band sizes L2-friendly.
-const MAX_THREADS: usize = 8;
+const MAX_THREADS: usize = 6;
 /// Hi-Z tile size (8x8 pixels) for per-band conservative occlusion rejection.
 const HIZ_SHIFT: usize = 3;
 const HIZ_TILE: usize = 1 << HIZ_SHIFT;
@@ -59,6 +59,9 @@ pub struct RenderConfig {
     pub sky_tex_id: Option<u16>,
 }
 
+/// Maximum analytical dynamic point lights evaluated per span on dynamic geometry.
+pub const MAX_RASTER_POINT_LIGHTS: usize = 32;
+
 /// View-space analytical spotlight configuration evaluated per 16 px span on lightmapped geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct FlashlightSpec {
@@ -69,6 +72,31 @@ pub struct FlashlightSpec {
     pub cos_inner: f32,
     pub color: [f32; 3],
     pub intensity: f32,
+}
+
+/// World-space analytical point light evaluated per 16 px span on dynamic (non-lightmapped) meshes.
+#[derive(Clone, Copy, Debug)]
+pub struct PointLightSpec {
+    pub pos: Vec3,
+    pub color: [f32; 3],
+    pub range: f32,
+    pub intensity: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PointLightView {
+    pos: [f32; 3],
+    color_int: [f32; 3],
+    range_sq: f32,
+    inv_range: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PointLightsCtx<'a> {
+    lights: &'a [PointLightView],
+    inv_focal: f32,
+    cx: f32,
+    cy: f32,
 }
 
 /// Multiplicative world-space shadow decal rendered against the existing Z-buffer.
@@ -165,6 +193,7 @@ struct TriStyle {
     use_lightmap: bool,
     use_specular: bool,
     use_flashlight: bool,
+    pl_mask: u32,
     blend: BlendMode,
     opacity256: u32,
     nv: [f32; 3],
@@ -238,6 +267,7 @@ struct ProjectedTri {
     use_lightmap: bool,
     use_specular: bool,
     use_flashlight: bool,
+    pl_mask: u32,
     blend: BlendMode,
     opacity256: u32,
 }
@@ -375,6 +405,7 @@ struct RasterCtx<'a> {
     fog: FogParams,
     spec: SpecParams,
     flashlight: FlashlightParams,
+    point_lights: PointLightsCtx<'a>,
 }
 
 struct StripJob<'a> {
@@ -438,6 +469,31 @@ fn process_strip(job: StripJob<'_>, pass: StripPass<'_>) {
     }
 }
 
+struct StripQueue<'a> {
+    next: usize,
+    count: usize,
+    slots: [Option<StripJob<'a>>; 64],
+}
+
+fn drain_strip_queue(queue: &Mutex<StripQueue<'_>>, pass: StripPass<'_>) {
+    loop {
+        let next_job = {
+            let mut guard = queue.lock().unwrap();
+            let idx = guard.next;
+            if idx < guard.count {
+                guard.next = idx + 1;
+                guard.slots[idx].take()
+            } else {
+                None
+            }
+        };
+        match next_job {
+            Some(job) => process_strip(job, pass),
+            None => break,
+        }
+    }
+}
+
 pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
@@ -456,6 +512,7 @@ pub struct Framebuffer {
     pending_depth_clear: bool,
     clean_clear: Option<u32>,
     flashlight: Option<FlashlightSpec>,
+    point_lights_view: Vec<PointLightView>,
     time_sec: f32,
     num_threads: usize,
     pool: Option<rayon::ThreadPool>,
@@ -464,10 +521,17 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn new(width: usize, height: usize) -> Self {
-        let num_threads = thread::available_parallelism()
+        let avail = thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, MAX_THREADS);
+            .unwrap_or(1);
+        let reserve = if avail >= 8 {
+            2
+        } else if avail >= 4 {
+            1
+        } else {
+            0
+        };
+        let num_threads = avail.saturating_sub(reserve).clamp(1, MAX_THREADS);
         let num_strips = height.div_ceil(STRIP_ROWS);
         let mut strip_hiz = Vec::with_capacity(num_strips);
         for s in 0..num_strips {
@@ -479,7 +543,8 @@ impl Framebuffer {
         let strip_trans_bins = (0..num_strips).map(|_| Vec::with_capacity(64)).collect();
         let pool = if num_threads > 1 {
             rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads)
+                .num_threads(num_threads - 1)
+                .thread_name(|i| format!("sliver-rast-{i}"))
                 .build()
                 .ok()
         } else {
@@ -503,6 +568,7 @@ impl Framebuffer {
             pending_depth_clear: false,
             clean_clear: None,
             flashlight: None,
+            point_lights_view: Vec::with_capacity(MAX_RASTER_POINT_LIGHTS),
             time_sec: 0.0,
             num_threads,
             pool,
@@ -811,7 +877,31 @@ impl Framebuffer {
         cam: &Camera,
         cfg: &RenderConfig,
     ) -> usize {
-        self.draw_triangles_inner(tris, None, textures, None, None, cam, cfg)
+        self.draw_triangles_inner(tris, None, textures, None, None, &[], None, cam, cfg)
+    }
+
+    /// Draws dynamic `tris` with per-16 px analytical point lights and optional per-triangle bitmasks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_triangles_with_point_lights(
+        &mut self,
+        tris: &[Tri],
+        textures: &[Texture],
+        cam: &Camera,
+        cfg: &RenderConfig,
+        point_lights: &[PointLightSpec],
+        tri_light_masks: Option<&[u32]>,
+    ) -> usize {
+        self.draw_triangles_inner(
+            tris,
+            None,
+            textures,
+            None,
+            None,
+            point_lights,
+            tri_light_masks,
+            cam,
+            cfg,
+        )
     }
 
     /// Draws `tris` using hierarchical BVH frustum culling before projection and clipping.
@@ -823,7 +913,7 @@ impl Framebuffer {
         cam: &Camera,
         cfg: &RenderConfig,
     ) -> usize {
-        self.draw_triangles_inner(tris, Some(bvh), textures, None, None, cam, cfg)
+        self.draw_triangles_inner(tris, Some(bvh), textures, None, None, &[], None, cam, cfg)
     }
 
     /// Draws `tris` using BVH frustum culling and an optional static `LightmapAtlas`.
@@ -836,7 +926,7 @@ impl Framebuffer {
         cam: &Camera,
         cfg: &RenderConfig,
     ) -> usize {
-        self.draw_triangles_inner(tris, bvh, textures, lightmap, None, cam, cfg)
+        self.draw_triangles_inner(tris, bvh, textures, lightmap, None, &[], None, cam, cfg)
     }
 
     /// Draws `tris` using BVH frustum culling, optional static `LightmapAtlas`, and optional `PvsData`.
@@ -851,7 +941,7 @@ impl Framebuffer {
         cam: &Camera,
         cfg: &RenderConfig,
     ) -> usize {
-        self.draw_triangles_inner(tris, bvh, textures, lightmap, pvs, cam, cfg)
+        self.draw_triangles_inner(tris, bvh, textures, lightmap, pvs, &[], None, cam, cfg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -862,6 +952,8 @@ impl Framebuffer {
         textures: &[Texture],
         lightmap: Option<&LightmapAtlas>,
         pvs: Option<&PvsData>,
+        point_lights: &[PointLightSpec],
+        tri_light_masks: Option<&[u32]>,
         cam: &Camera,
         cfg: &RenderConfig,
     ) -> usize {
@@ -952,6 +1044,25 @@ impl Framebuffer {
                 cy: 0.0,
             },
         };
+        self.point_lights_view.clear();
+        if !point_lights.is_empty() && cfg.vertex_lighting && !cfg.debug_slivers {
+            for pl in point_lights.iter().take(MAX_RASTER_POINT_LIGHTS) {
+                let pv = cam.world_to_view(pl.pos, right, up, forward);
+                let inv_range = if pl.range > 1e-4 { 1.0 / pl.range } else { 0.0 };
+                self.point_lights_view.push(PointLightView {
+                    pos: [pv.x, pv.y, pv.z],
+                    color_int: [
+                        pl.color[0] * pl.intensity,
+                        pl.color[1] * pl.intensity,
+                        pl.color[2] * pl.intensity,
+                    ],
+                    range_sq: pl.range * pl.range,
+                    inv_range,
+                });
+            }
+        }
+        let pl_count = self.point_lights_view.len();
+
         let pctx = ProjCtx {
             width: self.width,
             height: self.height,
@@ -975,6 +1086,7 @@ impl Framebuffer {
             None
         };
         let mut has_sky = false;
+        let mut any_lit = false;
         let use_sky_backdrop = self.has_sky_backdrop
             && !cfg.debug_slivers
             && self.sky_backdrop.len() == self.color.len();
@@ -1111,8 +1223,52 @@ impl Framebuffer {
             };
             let use_specular =
                 cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && !is_unlit && n.y > 0.7;
-            let use_flashlight = use_lightmap && flashlight.enabled;
-            let nv = if use_specular || use_flashlight {
+            let use_flashlight = (use_lightmap || use_gouraud) && flashlight.enabled;
+            let mut pl_mask = if !use_lightmap && use_gouraud && pl_count > 0 {
+                let raw_mask = tri_light_masks
+                    .and_then(|m| m.get(tri_idx).copied())
+                    .unwrap_or(if pl_count == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << pl_count) - 1
+                    });
+                let all_bits = if pl_count == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << pl_count) - 1
+                };
+                raw_mask & all_bits
+            } else {
+                0
+            };
+            if pl_mask != 0 {
+                let tmin = Vec3::new(
+                    tri.p0.x.min(tri.p1.x).min(tri.p2.x),
+                    tri.p0.y.min(tri.p1.y).min(tri.p2.y),
+                    tri.p0.z.min(tri.p1.z).min(tri.p2.z),
+                );
+                let tmax = Vec3::new(
+                    tri.p0.x.max(tri.p1.x).max(tri.p2.x),
+                    tri.p0.y.max(tri.p1.y).max(tri.p2.y),
+                    tri.p0.z.max(tri.p1.z).max(tri.p2.z),
+                );
+                let mut m = pl_mask;
+                let mut filtered = 0u32;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let pl = &point_lights[bit];
+                    let plane_d = n.dot(pl.pos - tri.p0);
+                    if plane_d > 0.0
+                        && plane_d < pl.range
+                        && point_aabb_dist_sq_v(pl.pos, tmin, tmax) < pl.range * pl.range
+                    {
+                        filtered |= 1u32 << bit;
+                    }
+                }
+                pl_mask = filtered;
+            }
+            let nv = if use_specular || use_flashlight || pl_mask != 0 {
                 [n.dot(right), n.dot(up), n.dot(forward)]
             } else {
                 [0.0; 3]
@@ -1159,6 +1315,7 @@ impl Framebuffer {
                 use_lightmap,
                 use_specular,
                 use_flashlight,
+                pl_mask,
                 blend,
                 opacity256,
                 nv,
@@ -1168,6 +1325,9 @@ impl Framebuffer {
                 if let Some(proj) = project_tri(c.0, c.1, c.2, &pctx, style) {
                     if tex_id == SKY_TEX {
                         has_sky = true;
+                    }
+                    if !is_unlit {
+                        any_lit = true;
                     }
                     if matches!(blend, BlendMode::Translucent | BlendMode::Additive) {
                         trans_projected_vec.push(proj);
@@ -1208,7 +1368,10 @@ impl Framebuffer {
         // Back-to-front sort (smallest 1/z sum first) for proper alpha/additive compositing.
         trans_projected_vec.sort_unstable_by(|a, b| a.sort_iz.total_cmp(&b.sort_iz));
 
-        if has_sky && !use_sky_backdrop && let Some(sky_id) = active_sky_tex {
+        if has_sky
+            && !use_sky_backdrop
+            && let Some(sky_id) = active_sky_tex
+        {
             build_sky_lut(
                 &mut self.sky_lut,
                 sky_id,
@@ -1260,13 +1423,32 @@ impl Framebuffer {
                 fog,
                 spec,
                 flashlight,
+                point_lights: PointLightsCtx {
+                    lights: &self.point_lights_view,
+                    inv_focal: 1.0 / focal,
+                    cx: wf * 0.5,
+                    cy: hf * 0.5,
+                },
             },
         };
 
-        let active_threads = if self.num_threads <= 1 || drawn < MT_TRI_THRESHOLD {
+        let needs_strip_init =
+            pass.pending_clear.is_some() || pass.pending_depth_clear || pass.was_clean_clear;
+        let active_strips = if needs_strip_init {
+            self.strip_bins.len()
+        } else {
+            self.strip_bins
+                .iter()
+                .zip(self.strip_trans_bins.iter())
+                .filter(|(b, tb)| !b.is_empty() || !tb.is_empty())
+                .count()
+        };
+
+        let min_mt_tris = if any_lit { MT_TRI_THRESHOLD } else { 32 };
+        let active_threads = if self.num_threads <= 1 || drawn < min_mt_tris || active_strips <= 2 {
             1
         } else {
-            self.num_threads.min(self.strip_bins.len())
+            self.num_threads.min(active_strips)
         };
 
         if active_threads <= 1 || self.pool.is_none() {
@@ -1279,38 +1461,66 @@ impl Framebuffer {
                 .zip(self.strip_trans_bins.iter())
                 .enumerate()
             {
+                let bin_slice = bin.as_slice();
+                let trans_slice = trans_bin.as_slice();
+                if !needs_strip_init && bin_slice.is_empty() && trans_slice.is_empty() {
+                    continue;
+                }
                 let job = StripJob {
                     y0: strip_idx * STRIP_ROWS,
                     color,
                     inv_z,
                     hiz,
-                    bin: bin.as_slice(),
-                    trans_bin: trans_bin.as_slice(),
+                    bin: bin_slice,
+                    trans_bin: trans_slice,
                 };
                 process_strip(job, pass);
             }
         } else if let Some(pool) = self.pool.as_ref() {
-            pool.install(|| {
-                self.color
-                    .par_chunks_mut(strip_px)
-                    .zip(self.inv_z.par_chunks_mut(strip_px))
-                    .zip(self.strip_hiz.par_iter_mut())
-                    .zip(self.strip_bins.par_iter())
-                    .zip(self.strip_trans_bins.par_iter())
-                    .enumerate()
-                    .for_each(|(strip_idx, ((((color, inv_z), hiz), bin), trans_bin))| {
-                        process_strip(
-                            StripJob {
-                                y0: strip_idx * STRIP_ROWS,
-                                color,
-                                inv_z,
-                                hiz,
-                                bin: bin.as_slice(),
-                                trans_bin: trans_bin.as_slice(),
-                            },
-                            pass,
-                        );
+            let mut slots: [Option<StripJob<'_>>; 64] = [const { None }; 64];
+            let mut count = 0usize;
+            for (strip_idx, ((((color, inv_z), hiz), bin), trans_bin)) in self
+                .color
+                .chunks_mut(strip_px)
+                .zip(self.inv_z.chunks_mut(strip_px))
+                .zip(self.strip_hiz.iter_mut())
+                .zip(self.strip_bins.iter())
+                .zip(self.strip_trans_bins.iter())
+                .enumerate()
+            {
+                let bin_slice = bin.as_slice();
+                let trans_slice = trans_bin.as_slice();
+                if !needs_strip_init && bin_slice.is_empty() && trans_slice.is_empty() {
+                    continue;
+                }
+                let job = StripJob {
+                    y0: strip_idx * STRIP_ROWS,
+                    color,
+                    inv_z,
+                    hiz,
+                    bin: bin_slice,
+                    trans_bin: trans_slice,
+                };
+                if count < slots.len() {
+                    slots[count] = Some(job);
+                    count += 1;
+                } else {
+                    process_strip(job, pass);
+                }
+            }
+            let queue = Mutex::new(StripQueue {
+                next: 0,
+                count,
+                slots,
+            });
+            let queue_ref = &queue;
+            pool.in_place_scope(|s| {
+                for _ in 1..active_threads {
+                    s.spawn(move |_| {
+                        drain_strip_queue(queue_ref, pass);
                     });
+                }
+                drain_strip_queue(queue_ref, pass);
             });
         }
 
@@ -1500,6 +1710,7 @@ fn project_tri(
         use_lightmap: style.use_lightmap,
         use_specular: style.use_specular,
         use_flashlight: style.use_flashlight && max_iz > ctx.fl_inv_range,
+        pl_mask: style.pl_mask,
         blend: style.blend,
         opacity256: style.opacity256,
     })
@@ -1694,6 +1905,7 @@ fn rasterize_band<const USE_HIZ: bool>(
                     ctx.fog,
                     ctx.spec,
                     ctx.flashlight,
+                    ctx.point_lights,
                 );
             } else if tri.use_lightmap {
                 dispatch_textured::<true>(band, y0, y1, tri, tex, ctx);
@@ -1702,37 +1914,91 @@ fn rasterize_band<const USE_HIZ: bool>(
             }
         } else if tri.use_lightmap {
             dispatch_solid_lm(band, y0, y1, tri, ctx);
+        } else if tri.use_specular {
+            match (tri.need_fog, tri.use_gouraud) {
+                (true, true) => scan_solid::<true, true, true>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (false, true) => scan_solid::<false, true, true>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (true, false) => scan_solid::<true, false, true>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (false, false) => scan_solid::<false, false, true>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+            }
         } else {
-            if tri.use_specular {
-                match (tri.need_fog, tri.use_gouraud) {
-                    (true, true) => {
-                        scan_solid::<true, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (false, true) => {
-                        scan_solid::<false, true, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (true, false) => {
-                        scan_solid::<true, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (false, false) => {
-                        scan_solid::<false, false, true>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                }
-            } else {
-                match (tri.need_fog, tri.use_gouraud) {
-                    (true, true) => {
-                        scan_solid::<true, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (false, true) => {
-                        scan_solid::<false, true, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (true, false) => {
-                        scan_solid::<true, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                    (false, false) => {
-                        scan_solid::<false, false, false>(band, y0, y1, tri, ctx.fog, ctx.spec)
-                    }
-                }
+            match (tri.need_fog, tri.use_gouraud) {
+                (true, true) => scan_solid::<true, true, false>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (false, true) => scan_solid::<false, true, false>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (true, false) => scan_solid::<true, false, false>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
+                (false, false) => scan_solid::<false, false, false>(
+                    band,
+                    y0,
+                    y1,
+                    tri,
+                    ctx.fog,
+                    ctx.spec,
+                    ctx.flashlight,
+                    ctx.point_lights,
+                ),
             }
         }
     }
@@ -1781,6 +2047,7 @@ fn rasterize_translucent_band<const USE_HIZ: bool>(
             ctx.fog,
             ctx.spec,
             ctx.flashlight,
+            ctx.point_lights,
         );
     }
 }
@@ -1806,6 +2073,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, false, true) => scan_textured::<true, false, true, true, LIGHTMAP>(
                 band,
@@ -1817,6 +2085,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, true, true) => scan_textured::<false, true, true, true, LIGHTMAP>(
                 band,
@@ -1828,6 +2097,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, false, true) => scan_textured::<false, false, true, true, LIGHTMAP>(
                 band,
@@ -1839,6 +2109,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, true, false) => scan_textured::<true, true, false, true, LIGHTMAP>(
                 band,
@@ -1850,6 +2121,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, false, false) => scan_textured::<true, false, false, true, LIGHTMAP>(
                 band,
@@ -1861,6 +2133,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, true, false) => scan_textured::<false, true, false, true, LIGHTMAP>(
                 band,
@@ -1872,6 +2145,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, false, false) => scan_textured::<false, false, false, true, LIGHTMAP>(
                 band,
@@ -1883,6 +2157,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
         }
     } else {
@@ -1897,6 +2172,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, false, true) => scan_textured::<true, false, true, false, LIGHTMAP>(
                 band,
@@ -1908,6 +2184,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, true, true) => scan_textured::<false, true, true, false, LIGHTMAP>(
                 band,
@@ -1919,6 +2196,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, false, true) => scan_textured::<false, false, true, false, LIGHTMAP>(
                 band,
@@ -1930,6 +2208,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, true, false) => scan_textured::<true, true, false, false, LIGHTMAP>(
                 band,
@@ -1941,6 +2220,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (true, false, false) => scan_textured::<true, false, false, false, LIGHTMAP>(
                 band,
@@ -1952,6 +2232,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, true, false) => scan_textured::<false, true, false, false, LIGHTMAP>(
                 band,
@@ -1963,6 +2244,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
             (false, false, false) => scan_textured::<false, false, false, false, LIGHTMAP>(
                 band,
@@ -1974,6 +2256,7 @@ fn dispatch_textured<const LIGHTMAP: bool>(
                 ctx.fog,
                 ctx.spec,
                 ctx.flashlight,
+                ctx.point_lights,
             ),
         }
     }
@@ -2219,6 +2502,7 @@ fn scan_sky(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
     band: &mut Band<'_>,
     y0: usize,
@@ -2226,8 +2510,11 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
     tri: &ProjectedTri,
     fog: FogParams,
     spec: SpecParams,
+    fl: FlashlightParams,
+    pls: PointLightsCtx<'_>,
 ) {
     let solid_packed = tri.solid_packed;
+    let use_fl = tri.use_flashlight || tri.pl_mask != 0;
 
     for y in y0..=y1 {
         let dy = (y - tri.min_y) as f32;
@@ -2255,6 +2542,23 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
             let mut spec_fp = 0i32;
             let mut dspec_fp = 0i32;
             let mut spec_rem = 0usize;
+            let mut fl_rgb0 = if use_fl {
+                let z0 = 1.0 / iz.max(1e-7);
+                eval_span_dynamic_lights(
+                    x_start as f32 + 0.5,
+                    py,
+                    z0,
+                    tri.nv,
+                    tri.use_flashlight,
+                    tri.pl_mask,
+                    fl,
+                    pls,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let mut fl_step = LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0);
+            let mut fl_rem = 0usize;
             let total_end = x_end + 1;
             let mut px_x = x_start;
 
@@ -2278,29 +2582,90 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
                     spec0 = next_s;
                     spec_rem = chunk;
                 }
+                if use_fl && fl_rem == 0 {
+                    let remaining = total_end - px_x;
+                    let chunk = remaining.min(SPAN_SIZE);
+                    let (fl_rgb1, span_steps) = if remaining > SPAN_SIZE {
+                        let z1 = 1.0 / (iz + tri.diz_dx * (SPAN_SIZE as f32)).max(1e-7);
+                        let rgb1 = eval_span_dynamic_lights(
+                            (px_x + SPAN_SIZE) as f32 + 0.5,
+                            py,
+                            z1,
+                            tri.nv,
+                            tri.use_flashlight,
+                            tri.pl_mask,
+                            fl,
+                            pls,
+                        );
+                        (rgb1, SPAN_SIZE as i32)
+                    } else if chunk > 1 {
+                        let steps = (chunk - 1) as f32;
+                        let z1 = 1.0 / (iz + tri.diz_dx * steps).max(1e-7);
+                        let rgb1 = eval_span_dynamic_lights(
+                            (px_x + chunk - 1) as f32 + 0.5,
+                            py,
+                            z1,
+                            tri.nv,
+                            tri.use_flashlight,
+                            tri.pl_mask,
+                            fl,
+                            pls,
+                        );
+                        (rgb1, (chunk - 1) as i32)
+                    } else {
+                        (fl_rgb0, 0)
+                    };
+                    fl_step = LightStepper16::new(
+                        RgbLightFp16 {
+                            r: (fl_rgb0.0 as i32) << 16,
+                            g: (fl_rgb0.1 as i32) << 16,
+                            b: (fl_rgb0.2 as i32) << 16,
+                        },
+                        RgbLightFp16 {
+                            r: (fl_rgb1.0 as i32) << 16,
+                            g: (fl_rgb1.1 as i32) << 16,
+                            b: (fl_rgb1.2 as i32) << 16,
+                        },
+                        span_steps,
+                    );
+                    fl_rgb0 = fl_rgb1;
+                    fl_rem = chunk;
+                }
                 let (lr, lg, lb) = if GOURAUD {
                     light_step.next_rgb()
+                } else {
+                    (0, 0, 0)
+                };
+                let (mr, mg, mb) = if use_fl {
+                    fl_step.next_rgb()
                 } else {
                     (0, 0, 0)
                 };
                 if iz > *iz_cell {
                     *iz_cell = iz;
                     wrote = true;
-                    let base = if GOURAUD {
-                        let m = modulate_xrgb8888(solid_packed, lr, lg, lb);
+                    let base = if GOURAUD || use_fl {
+                        let (fr, fg, fb) = if GOURAUD {
+                            if use_fl {
+                                ((lr + mr).min(256), (lg + mg).min(256), (lb + mb).min(256))
+                            } else {
+                                (lr, lg, lb)
+                            }
+                        } else {
+                            (mr, mg, mb)
+                        };
+                        let m = modulate_xrgb8888(solid_packed, fr, fg, fb);
                         if SPEC {
                             let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
-                            add_specular_packed(m, s256, lr, lg, lb)
+                            add_specular_packed(m, s256, fr, fg, fb)
                         } else {
                             m
                         }
+                    } else if SPEC {
+                        let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                        add_specular_packed(solid_packed, s256, 256, 256, 256)
                     } else {
-                        if SPEC {
-                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
-                            add_specular_packed(solid_packed, s256, 256, 256, 256)
-                        } else {
-                            solid_packed
-                        }
+                        solid_packed
                     };
                     *col_cell = if FOG {
                         if iz >= fog.iz_near {
@@ -2319,6 +2684,11 @@ fn scan_solid<const FOG: bool, const GOURAUD: bool, const SPEC: bool>(
                 if SPEC {
                     spec_fp = spec_fp.wrapping_add(dspec_fp);
                     spec_rem -= 1;
+                }
+                if use_fl {
+                    fl_rem -= 1;
+                }
+                if SPEC || use_fl {
                     px_x += 1;
                 }
             }
@@ -2533,8 +2903,11 @@ fn scan_textured<
     fog: FogParams,
     spec: SpecParams,
     fl: FlashlightParams,
+    pls: PointLightsCtx<'_>,
 ) {
     let shade256 = tri.shade256;
+    let has_dyn_span = tri.use_flashlight || tri.pl_mask != 0;
+    let use_span_fl = LIGHTMAP || has_dyn_span;
     let tw = tex.width;
     let tw_i32 = tex.width as i32;
     let th_i32 = tex.height as i32;
@@ -2573,16 +2946,29 @@ fn scan_textured<
                 0.0
             };
             let py = y as f32 + 0.5;
-            let mut lm_rgb0 = if LIGHTMAP {
-                let base = sample_lightmap_bilinear(
-                    lm.unwrap(),
-                    fast_floor_i64(lmuz * z0 * 65536.0),
-                    fast_floor_i64(lmvz * z0 * 65536.0),
-                );
-                if tri.use_flashlight {
+            let mut lm_rgb0 = if use_span_fl {
+                let base = if LIGHTMAP {
+                    sample_lightmap_bilinear(
+                        lm.unwrap(),
+                        fast_floor_i64(lmuz * z0 * 65536.0),
+                        fast_floor_i64(lmvz * z0 * 65536.0),
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                if has_dyn_span {
                     add_rgb256(
                         base,
-                        eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                        eval_span_dynamic_lights(
+                            x_start as f32 + 0.5,
+                            py,
+                            z0,
+                            tri.nv,
+                            tri.use_flashlight,
+                            tri.pl_mask,
+                            fl,
+                            pls,
+                        ),
                     )
                 } else {
                     base
@@ -2632,19 +3018,33 @@ fn scan_textured<
                 };
 
                 let mut next_lm = None;
-                let mut lm_step = if LIGHTMAP {
+                let mut lm_step = if use_span_fl {
                     let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
-                        let lmuz_n = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
-                        let lmvz_n = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
-                        let base1 = sample_lightmap_bilinear(
-                            lm.unwrap(),
-                            fast_floor_i64(lmuz_n * z1_span * 65536.0),
-                            fast_floor_i64(lmvz_n * z1_span * 65536.0),
-                        );
-                        let rgb1 = if tri.use_flashlight {
+                        let (lmuz_n, lmvz_n, base1) = if LIGHTMAP {
+                            let ln = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
+                            let vn = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
+                            let b1 = sample_lightmap_bilinear(
+                                lm.unwrap(),
+                                fast_floor_i64(ln * z1_span * 65536.0),
+                                fast_floor_i64(vn * z1_span * 65536.0),
+                            );
+                            (ln, vn, b1)
+                        } else {
+                            (0.0, 0.0, (0, 0, 0))
+                        };
+                        let rgb1 = if has_dyn_span {
                             add_rgb256(
                                 base1,
-                                eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                                eval_span_dynamic_lights(
+                                    end_x as f32 + 0.5,
+                                    py,
+                                    z1_span,
+                                    tri.nv,
+                                    tri.use_flashlight,
+                                    tri.pl_mask,
+                                    fl,
+                                    pls,
+                                ),
                             )
                         } else {
                             base1
@@ -2652,23 +3052,30 @@ fn scan_textured<
                         next_lm = Some((lmuz_n, lmvz_n, rgb1));
                         (rgb1, SPAN_SIZE as i32)
                     } else if chunk > 1 {
-                        let steps = (chunk - 1) as f32;
-                        let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
-                        let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
-                        let base1 = sample_lightmap_bilinear(
-                            lm.unwrap(),
-                            fast_floor_i64(lmu1 * 65536.0),
-                            fast_floor_i64(lmv1 * 65536.0),
-                        );
-                        let rgb1 = if tri.use_flashlight {
+                        let base1 = if LIGHTMAP {
+                            let steps = (chunk - 1) as f32;
+                            let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
+                            let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
+                            sample_lightmap_bilinear(
+                                lm.unwrap(),
+                                fast_floor_i64(lmu1 * 65536.0),
+                                fast_floor_i64(lmv1 * 65536.0),
+                            )
+                        } else {
+                            (0, 0, 0)
+                        };
+                        let rgb1 = if has_dyn_span {
                             add_rgb256(
                                 base1,
-                                eval_flashlight_view(
+                                eval_span_dynamic_lights(
                                     (end_x - 1) as f32 + 0.5,
                                     py,
                                     z1_span,
                                     tri.nv,
+                                    tri.use_flashlight,
+                                    tri.pl_mask,
                                     fl,
+                                    pls,
                                 ),
                             )
                         } else {
@@ -2740,7 +3147,7 @@ fn scan_textured<
                     } else {
                         (0, 0, 0)
                     };
-                    let (mr, mg, mb) = if LIGHTMAP {
+                    let (mr, mg, mb) = if use_span_fl {
                         lm_step.next_rgb()
                     } else {
                         (0, 0, 0)
@@ -2760,8 +3167,8 @@ fn scan_textured<
                                 let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
                                 pixels[ty * tw + tx]
                             };
-                            let lit = if LIGHTMAP || GOURAUD {
-                                let (fr, fg, fb) = if LIGHTMAP {
+                            let lit = if use_span_fl || GOURAUD {
+                                let (fr, fg, fb) = if use_span_fl {
                                     if GOURAUD {
                                         ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
                                     } else {
@@ -2839,9 +3246,12 @@ fn scan_textured_masked(
     fog: FogParams,
     spec: SpecParams,
     fl: FlashlightParams,
+    pls: PointLightsCtx<'_>,
 ) {
     let pow2 = tex.pow2.is_some();
     let use_lm = tri.use_lightmap && lm.is_some();
+    let has_dyn_span = tri.use_flashlight || tri.pl_mask != 0;
+    let use_span_fl = use_lm || has_dyn_span;
     let use_gouraud = tri.use_gouraud;
     let use_spec = tri.use_specular;
     let need_fog = tri.need_fog;
@@ -2883,16 +3293,29 @@ fn scan_textured_masked(
             0.0
         };
         let py = y as f32 + 0.5;
-        let mut lm_rgb0 = if use_lm {
-            let base = sample_lightmap_bilinear(
-                lm.unwrap(),
-                fast_floor_i64(lmuz * z0 * 65536.0),
-                fast_floor_i64(lmvz * z0 * 65536.0),
-            );
-            if tri.use_flashlight {
+        let mut lm_rgb0 = if use_span_fl {
+            let base = if use_lm {
+                sample_lightmap_bilinear(
+                    lm.unwrap(),
+                    fast_floor_i64(lmuz * z0 * 65536.0),
+                    fast_floor_i64(lmvz * z0 * 65536.0),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            if has_dyn_span {
                 add_rgb256(
                     base,
-                    eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                    eval_span_dynamic_lights(
+                        x_start as f32 + 0.5,
+                        py,
+                        z0,
+                        tri.nv,
+                        tri.use_flashlight,
+                        tri.pl_mask,
+                        fl,
+                        pls,
+                    ),
                 )
             } else {
                 base
@@ -2939,19 +3362,33 @@ fn scan_textured_masked(
             };
 
             let mut next_lm = None;
-            let mut lm_step = if use_lm {
+            let mut lm_step = if use_span_fl {
                 let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
-                    let lmuz_n = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
-                    let lmvz_n = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
-                    let base1 = sample_lightmap_bilinear(
-                        lm.unwrap(),
-                        fast_floor_i64(lmuz_n * z1_span * 65536.0),
-                        fast_floor_i64(lmvz_n * z1_span * 65536.0),
-                    );
-                    let rgb1 = if tri.use_flashlight {
+                    let (lmuz_n, lmvz_n, base1) = if use_lm {
+                        let ln = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
+                        let vn = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
+                        let b1 = sample_lightmap_bilinear(
+                            lm.unwrap(),
+                            fast_floor_i64(ln * z1_span * 65536.0),
+                            fast_floor_i64(vn * z1_span * 65536.0),
+                        );
+                        (ln, vn, b1)
+                    } else {
+                        (0.0, 0.0, (0, 0, 0))
+                    };
+                    let rgb1 = if has_dyn_span {
                         add_rgb256(
                             base1,
-                            eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                            eval_span_dynamic_lights(
+                                end_x as f32 + 0.5,
+                                py,
+                                z1_span,
+                                tri.nv,
+                                tri.use_flashlight,
+                                tri.pl_mask,
+                                fl,
+                                pls,
+                            ),
                         )
                     } else {
                         base1
@@ -2959,18 +3396,31 @@ fn scan_textured_masked(
                     next_lm = Some((lmuz_n, lmvz_n, rgb1));
                     (rgb1, SPAN_SIZE as i32)
                 } else if chunk > 1 {
-                    let steps = (chunk - 1) as f32;
-                    let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
-                    let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
-                    let base1 = sample_lightmap_bilinear(
-                        lm.unwrap(),
-                        fast_floor_i64(lmu1 * 65536.0),
-                        fast_floor_i64(lmv1 * 65536.0),
-                    );
-                    let rgb1 = if tri.use_flashlight {
+                    let base1 = if use_lm {
+                        let steps = (chunk - 1) as f32;
+                        let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
+                        let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
+                        sample_lightmap_bilinear(
+                            lm.unwrap(),
+                            fast_floor_i64(lmu1 * 65536.0),
+                            fast_floor_i64(lmv1 * 65536.0),
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let rgb1 = if has_dyn_span {
                         add_rgb256(
                             base1,
-                            eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1_span, tri.nv, fl),
+                            eval_span_dynamic_lights(
+                                (end_x - 1) as f32 + 0.5,
+                                py,
+                                z1_span,
+                                tri.nv,
+                                tri.use_flashlight,
+                                tri.pl_mask,
+                                fl,
+                                pls,
+                            ),
                         )
                     } else {
                         base1
@@ -3035,7 +3485,7 @@ fn scan_textured_masked(
                 } else {
                     (0, 0, 0)
                 };
-                let (mr, mg, mb) = if use_lm {
+                let (mr, mg, mb) = if use_span_fl {
                     lm_step.next_rgb()
                 } else {
                     (0, 0, 0)
@@ -3056,8 +3506,8 @@ fn scan_textured_masked(
                         if need_fog && cur_iz <= fog.iz_far {
                             *col_cell = fog.packed;
                         } else {
-                            let lit = if use_lm || use_gouraud {
-                                let (fr, fg, fb) = if use_lm {
+                            let lit = if use_span_fl || use_gouraud {
+                                let (fr, fg, fb) = if use_span_fl {
                                     if use_gouraud {
                                         ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
                                     } else {
@@ -3136,9 +3586,12 @@ fn scan_translucent(
     fog: FogParams,
     spec: SpecParams,
     fl: FlashlightParams,
+    pls: PointLightsCtx<'_>,
 ) {
     let is_additive = tri.blend == BlendMode::Additive;
     let use_lm = tri.use_lightmap && lm.is_some();
+    let has_dyn_span = tri.use_flashlight || tri.pl_mask != 0;
+    let use_span_fl = use_lm || has_dyn_span;
     let use_gouraud = tri.use_gouraud;
     let use_spec = tri.use_specular;
     let need_fog = tri.need_fog;
@@ -3197,16 +3650,29 @@ fn scan_translucent(
             0.0
         };
         let py = y as f32 + 0.5;
-        let mut lm_rgb0 = if use_lm {
-            let base = sample_lightmap_bilinear(
-                lm.unwrap(),
-                fast_floor_i64(lmuz * z0 * 65536.0),
-                fast_floor_i64(lmvz * z0 * 65536.0),
-            );
-            if tri.use_flashlight {
+        let mut lm_rgb0 = if use_span_fl {
+            let base = if use_lm {
+                sample_lightmap_bilinear(
+                    lm.unwrap(),
+                    fast_floor_i64(lmuz * z0 * 65536.0),
+                    fast_floor_i64(lmvz * z0 * 65536.0),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            if has_dyn_span {
                 add_rgb256(
                     base,
-                    eval_flashlight_view(x_start as f32 + 0.5, py, z0, tri.nv, fl),
+                    eval_span_dynamic_lights(
+                        x_start as f32 + 0.5,
+                        py,
+                        z0,
+                        tri.nv,
+                        tri.use_flashlight,
+                        tri.pl_mask,
+                        fl,
+                        pls,
+                    ),
                 )
             } else {
                 base
@@ -3252,19 +3718,33 @@ fn scan_translucent(
             };
 
             let mut next_lm = None;
-            let mut lm_step = if use_lm {
+            let mut lm_step = if use_span_fl {
                 let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
-                    let lmuz_n = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
-                    let lmvz_n = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
-                    let base1 = sample_lightmap_bilinear(
-                        lm.unwrap(),
-                        fast_floor_i64(lmuz_n * z1_span * 65536.0),
-                        fast_floor_i64(lmvz_n * z1_span * 65536.0),
-                    );
-                    let rgb1 = if tri.use_flashlight {
+                    let (lmuz_n, lmvz_n, base1) = if use_lm {
+                        let ln = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
+                        let vn = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
+                        let b1 = sample_lightmap_bilinear(
+                            lm.unwrap(),
+                            fast_floor_i64(ln * z1_span * 65536.0),
+                            fast_floor_i64(vn * z1_span * 65536.0),
+                        );
+                        (ln, vn, b1)
+                    } else {
+                        (0.0, 0.0, (0, 0, 0))
+                    };
+                    let rgb1 = if has_dyn_span {
                         add_rgb256(
                             base1,
-                            eval_flashlight_view(end_x as f32 + 0.5, py, z1_span, tri.nv, fl),
+                            eval_span_dynamic_lights(
+                                end_x as f32 + 0.5,
+                                py,
+                                z1_span,
+                                tri.nv,
+                                tri.use_flashlight,
+                                tri.pl_mask,
+                                fl,
+                                pls,
+                            ),
                         )
                     } else {
                         base1
@@ -3272,18 +3752,31 @@ fn scan_translucent(
                     next_lm = Some((lmuz_n, lmvz_n, rgb1));
                     (rgb1, SPAN_SIZE as i32)
                 } else if chunk > 1 {
-                    let steps = (chunk - 1) as f32;
-                    let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
-                    let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
-                    let base1 = sample_lightmap_bilinear(
-                        lm.unwrap(),
-                        fast_floor_i64(lmu1 * 65536.0),
-                        fast_floor_i64(lmv1 * 65536.0),
-                    );
-                    let rgb1 = if tri.use_flashlight {
+                    let base1 = if use_lm {
+                        let steps = (chunk - 1) as f32;
+                        let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
+                        let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
+                        sample_lightmap_bilinear(
+                            lm.unwrap(),
+                            fast_floor_i64(lmu1 * 65536.0),
+                            fast_floor_i64(lmv1 * 65536.0),
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let rgb1 = if has_dyn_span {
                         add_rgb256(
                             base1,
-                            eval_flashlight_view((end_x - 1) as f32 + 0.5, py, z1_span, tri.nv, fl),
+                            eval_span_dynamic_lights(
+                                (end_x - 1) as f32 + 0.5,
+                                py,
+                                z1_span,
+                                tri.nv,
+                                tri.use_flashlight,
+                                tri.pl_mask,
+                                fl,
+                                pls,
+                            ),
                         )
                     } else {
                         base1
@@ -3350,7 +3843,7 @@ fn scan_translucent(
                 } else {
                     (0, 0, 0)
                 };
-                let (mr, mg, mb) = if use_lm {
+                let (mr, mg, mb) = if use_span_fl {
                     lm_step.next_rgb()
                 } else {
                     (0, 0, 0)
@@ -3378,8 +3871,8 @@ fn scan_translucent(
                     };
 
                     if alpha256 > 0 {
-                        let lit = if use_lm || use_gouraud {
-                            let (fr, fg, fb) = if use_lm {
+                        let lit = if use_span_fl || use_gouraud {
+                            let (fr, fg, fb) = if use_span_fl {
                                 if use_gouraud {
                                     ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
                                 } else {
@@ -3415,8 +3908,8 @@ fn scan_translucent(
                                 if cur_iz <= fog.iz_far {
                                     0
                                 } else {
-                                    let t256 =
-                                        (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32).min(256);
+                                    let t256 = (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32)
+                                        .min(256);
                                     (alpha256 * (256 - t256)) >> 8
                                 }
                             } else {
@@ -3430,8 +3923,8 @@ fn scan_translucent(
                                 if cur_iz <= fog.iz_far {
                                     fog.packed
                                 } else {
-                                    let t256 =
-                                        (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32).min(256);
+                                    let t256 = (((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32)
+                                        .min(256);
                                     lerp_packed(lit, fog.packed, t256)
                                 }
                             } else {
@@ -3580,6 +4073,58 @@ fn soft_compress_256(raw: f32) -> u32 {
     (comp.clamp(0.0, 1.0) * 256.0) as u32
 }
 
+#[inline(always)]
+fn point_aabb_dist_sq_v(p: Vec3, min: Vec3, max: Vec3) -> f32 {
+    let dx = (min.x - p.x).max(0.0).max(p.x - max.x);
+    let dy = (min.y - p.y).max(0.0).max(p.y - max.y);
+    let dz = (min.z - p.z).max(0.0).max(p.z - max.z);
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline(always)]
+fn eval_flashlight_linear(
+    rx: f32,
+    ry: f32,
+    z: f32,
+    nv: [f32; 3],
+    fl: FlashlightParams,
+) -> (f32, f32, f32) {
+    let r2_unit = rx * rx + ry * ry + 1.0;
+    let d2 = z * z * r2_unit;
+    if d2 >= fl.range_sq {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let cdx = rx * z;
+    let cdy = ry * z;
+    let cdz = z + 1.5;
+    let cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
+    if fl.cos_outer > 0.0 && cdz * cdz <= fl.cos_outer_sq * cd2 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let ndl_unnorm = -(nv[0] * rx + nv[1] * ry + nv[2]);
+    if ndl_unnorm <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let align = cdz / cd2.sqrt();
+    if align <= fl.cos_outer {
+        return (0.0, 0.0, 0.0);
+    }
+    let ndl = ndl_unnorm / r2_unit.sqrt();
+    let t = ((align - fl.cos_outer) * fl.inv_cone_span).clamp(0.0, 1.0);
+    let cone = t * t * (3.0 - 2.0 * t);
+    let raw_atten = 1.0 / (1.0 + fl.falloff_k * d2);
+    let atten = ((raw_atten - fl.f_range) * fl.inv_range_span).clamp(0.0, 1.0);
+    let facing = ndl.min(1.0).sqrt();
+    let spot = fl.intensity * atten * cone * facing;
+    if spot <= 0.002 {
+        return (0.0, 0.0, 0.0);
+    }
+    (fl.color[0] * spot, fl.color[1] * spot, fl.color[2] * spot)
+}
+
 /// Evaluates the camera-mounted spotlight in view space at span endpoint `(px, py, z)`.
 #[inline(always)]
 fn eval_flashlight_view(
@@ -3591,43 +4136,84 @@ fn eval_flashlight_view(
 ) -> (u32, u32, u32) {
     let rx = (px - fl.cx) * fl.inv_focal;
     let ry = (fl.cy - py) * fl.inv_focal;
-    let r2_unit = rx * rx + ry * ry + 1.0;
-    let d2 = z * z * r2_unit;
-    if d2 >= fl.range_sq {
-        return (0, 0, 0);
-    }
-
-    let cdx = rx * z;
-    let cdy = ry * z;
-    let cdz = z + 1.5;
-    let cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
-    if fl.cos_outer > 0.0 && cdz * cdz <= fl.cos_outer_sq * cd2 {
-        return (0, 0, 0);
-    }
-
-    let ndl_unnorm = -(nv[0] * rx + nv[1] * ry + nv[2]);
-    if ndl_unnorm <= 0.0 {
-        return (0, 0, 0);
-    }
-
-    let align = cdz / cd2.sqrt();
-    if align <= fl.cos_outer {
-        return (0, 0, 0);
-    }
-    let ndl = ndl_unnorm / r2_unit.sqrt();
-    let t = ((align - fl.cos_outer) * fl.inv_cone_span).clamp(0.0, 1.0);
-    let cone = t * t * (3.0 - 2.0 * t);
-    let raw_atten = 1.0 / (1.0 + fl.falloff_k * d2);
-    let atten = ((raw_atten - fl.f_range) * fl.inv_range_span).clamp(0.0, 1.0);
-    let facing = ndl.min(1.0).sqrt();
-    let spot = fl.intensity * atten * cone * facing;
-    if spot <= 0.002 {
+    let (r, g, b) = eval_flashlight_linear(rx, ry, z, nv, fl);
+    if r <= 0.0 && g <= 0.0 && b <= 0.0 {
         return (0, 0, 0);
     }
     (
-        soft_compress_256(fl.color[0] * spot),
-        soft_compress_256(fl.color[1] * spot),
-        soft_compress_256(fl.color[2] * spot),
+        soft_compress_256(r),
+        soft_compress_256(g),
+        soft_compress_256(b),
+    )
+}
+
+/// Evaluates the flashlight and/or active dynamic point lights in view space at a 16 px span endpoint.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_span_dynamic_lights(
+    px: f32,
+    py: f32,
+    z: f32,
+    nv: [f32; 3],
+    use_fl: bool,
+    pl_mask: u32,
+    fl: FlashlightParams,
+    pls: PointLightsCtx<'_>,
+) -> (u32, u32, u32) {
+    if pl_mask == 0 {
+        return if use_fl {
+            eval_flashlight_view(px, py, z, nv, fl)
+        } else {
+            (0, 0, 0)
+        };
+    }
+
+    let rx = (px - pls.cx) * pls.inv_focal;
+    let ry = (pls.cy - py) * pls.inv_focal;
+    let vx = rx * z;
+    let vy = ry * z;
+
+    let (mut rr, mut rg, mut rb) = if use_fl {
+        eval_flashlight_linear(rx, ry, z, nv, fl)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let mut mask = pl_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let pl = &pls.lights[idx];
+        let dx = pl.pos[0] - vx;
+        let dy = pl.pos[1] - vy;
+        let dz = pl.pos[2] - z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 >= pl.range_sq {
+            continue;
+        }
+        let (ndl, dist) = if d2 > 1e-8 {
+            let dist = d2.sqrt();
+            ((nv[0] * dx + nv[1] * dy + nv[2] * dz) / dist, dist)
+        } else {
+            (1.0, 0.0)
+        };
+        if ndl <= 0.0 {
+            continue;
+        }
+        let lin = (1.0 - dist * pl.inv_range).max(0.0);
+        let s = (lin * lin) * ndl;
+        rr += pl.color_int[0] * s;
+        rg += pl.color_int[1] * s;
+        rb += pl.color_int[2] * s;
+    }
+
+    if rr <= 1e-4 && rg <= 1e-4 && rb <= 1e-4 {
+        return (0, 0, 0);
+    }
+    (
+        soft_compress_256(rr),
+        soft_compress_256(rg),
+        soft_compress_256(rb),
     )
 }
 
@@ -4419,9 +5005,18 @@ mod tests {
 
         let c = fb_st.color[60 * 160 + 80];
         let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
-        assert!((90..=110).contains(&r), "expected blended red ~100, got {r}");
-        assert!((110..=130).contains(&g), "expected additive green ~120, got {g}");
-        assert!((90..=110).contains(&b), "expected blended blue ~100, got {b}");
+        assert!(
+            (90..=110).contains(&r),
+            "expected blended red ~100, got {r}"
+        );
+        assert!(
+            (110..=130).contains(&g),
+            "expected additive green ~120, got {g}"
+        );
+        assert!(
+            (90..=110).contains(&b),
+            "expected blended blue ~100, got {b}"
+        );
         // Translucent and additive passes must leave the opaque background depth untouched.
         assert!((fb_st.inv_z[60 * 160 + 80] - (1.0 / 6.0)).abs() < 0.01);
     }
@@ -4491,7 +5086,11 @@ mod tests {
     #[test]
     fn scroll_uv_shifts_sampled_texels_over_time() {
         // 2x2 texture: left column red, right column blue.
-        let tex = Texture::new(2, 2, vec![0x00FF_0000, 0x0000_00FF, 0x00FF_0000, 0x0000_00FF]);
+        let tex = Texture::new(
+            2,
+            2,
+            vec![0x00FF_0000, 0x0000_00FF, 0x00FF_0000, 0x0000_00FF],
+        );
         let mut q0 = Tri::new_textured(
             Vec3::new(-2.0, -2.0, -2.0),
             Vec3::new(2.0, -2.0, -2.0),
