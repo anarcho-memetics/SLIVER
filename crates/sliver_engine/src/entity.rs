@@ -682,10 +682,14 @@ impl EntityWorld {
                 tri.lm_uv = [[-1.0, -1.0]; 3];
                 out_tris.push(tri);
             }
+            let shade_center = match e.motion {
+                EntityMotion::Door { closed_pos, .. } => closed_pos,
+                _ => e.transform.pos,
+            };
             out_spans.push(EntityDrawSpan {
                 start,
                 end: out_tris.len(),
-                center: e.transform.pos,
+                center: shade_center,
             });
         }
     }

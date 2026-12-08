@@ -3,7 +3,7 @@
 
 use crate::controller::WalkConfig;
 use crate::engine::World;
-use crate::lighting::{SceneLighting, demo_room_lights, lights_from_wad_hints};
+use crate::lighting::{GraphEnv, SceneLighting, demo_room_lights, lights_from_wad_hints};
 use crate::motion::ContactResponse;
 use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Skybox3D, Texture, Tri};
 use crate::wad::WadDoor;
@@ -27,6 +27,8 @@ const CHUNK_TEXA: [u8; 4] = *b"TEXA";
 const CHUNK_TSCR: [u8; 4] = *b"TSCR";
 /// Optional chunk storing an Unreal-style 3D skybox (`Phase 4.3C`).
 const CHUNK_SKY3: [u8; 4] = *b"SKY3";
+/// Optional chunk storing 6-face `LightGraph` node environment signatures (`Reactive GI`).
+const CHUNK_GENV: [u8; 4] = *b"GENV";
 
 /// Ready-to-run scene produced either by baking a `World` or by loading a `.slvg` archive.
 pub struct BakedScene {
@@ -144,6 +146,9 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
             let lmap = encode_lightmap(lm)?;
             aw.push_chunk(CHUNK_LMAP, &lmap)?;
         }
+        if !lighting.graph_env().is_empty() {
+            aw.push_chunk(CHUNK_GENV, &encode_graph_env(lighting.graph_env())?)?;
+        }
     }
     if let Some(pvs) = scene.pvs.as_ref() {
         let pvs_bytes = encode_pvs(pvs)?;
@@ -202,8 +207,19 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         (Some(lgph_bytes), Some(bake_bytes)) => {
             let graph = decode_light_graph(lgph_bytes)?;
             let baked_tris = decode_baked_tris(bake_bytes, graph.num_nodes())?;
-            let state = SceneLighting::from_baked(&mut world_tris, graph, baked_tris, lightmap)
-                .map_err(SlvgError::InvalidData)?;
+            let env = match archive.chunk(CHUNK_GENV) {
+                Some(genv_bytes) => Some(decode_graph_env(genv_bytes, graph.num_nodes())?),
+                None => None,
+            };
+            let state = SceneLighting::from_baked(
+                &mut world_tris,
+                &textures,
+                graph,
+                baked_tris,
+                lightmap,
+                env,
+            )
+            .map_err(SlvgError::InvalidData)?;
             Some(state)
         }
         (None, None) => None,
@@ -590,6 +606,51 @@ fn apply_tri_scrolls(bytes: &[u8], tris: &mut [Tri]) -> Result<(), SlvgError> {
     }
     r.finish()?;
     Ok(())
+}
+
+fn encode_graph_env(env: &GraphEnv) -> Result<Vec<u8>, SlvgError> {
+    let count =
+        u32::try_from(env.len()).map_err(|_| SlvgError::InvalidData("too many GraphEnv nodes"))?;
+    let mut w = SlvgWriter::with_capacity(4 + env.len() * 24);
+    w.write_u32(count);
+    for (albs, dists) in env.face_albedo.iter().zip(env.face_dist.iter()) {
+        for rgb in albs {
+            w.write_bytes(rgb);
+        }
+        w.write_bytes(dists);
+    }
+    Ok(w.into_bytes())
+}
+
+fn decode_graph_env(bytes: &[u8], expected_nodes: usize) -> Result<GraphEnv, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let count = r.read_u32()? as usize;
+    if count != expected_nodes {
+        return Err(SlvgError::InvalidData(
+            "GENV node count does not match LGPH",
+        ));
+    }
+    let byte_len = count.checked_mul(24).ok_or(SlvgError::UnexpectedEof)?;
+    let raw = r.read_exact(byte_len)?;
+    let mut face_albedo = Vec::with_capacity(count);
+    let mut face_dist = Vec::with_capacity(count);
+    for chunk in raw.as_chunks::<24>().0 {
+        let mut albs = [[0u8; 3]; 6];
+        for (f, dst) in albs.iter_mut().enumerate() {
+            let base = f * 3;
+            *dst = [chunk[base], chunk[base + 1], chunk[base + 2]];
+        }
+        let dists = [
+            chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ];
+        face_albedo.push(albs);
+        face_dist.push(dists);
+    }
+    r.finish()?;
+    Ok(GraphEnv {
+        face_albedo,
+        face_dist,
+    })
 }
 
 fn write_blob(w: &mut SlvgWriter, bytes: &[u8]) -> Result<(), SlvgError> {

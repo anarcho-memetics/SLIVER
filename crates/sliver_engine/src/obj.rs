@@ -221,7 +221,10 @@ fn load_obj_map_inner(path: &Path, allow_skybox: bool) -> Result<ObjMap, String>
                     }
                 }
                 Err(e) => {
-                    eprintln!("Warning: could not read mtllib '{}': {e}", mtl_path.display());
+                    eprintln!(
+                        "Warning: could not read mtllib '{}': {e}",
+                        mtl_path.display()
+                    );
                 }
             }
         }
@@ -300,7 +303,10 @@ fn load_obj_map_inner(path: &Path, allow_skybox: bool) -> Result<ObjMap, String>
                         yaw_speed: spec.yaw_speed,
                     }),
                     Err(e) => {
-                        eprintln!("Warning: could not load 3D skybox '{}': {e}", sb_path.display());
+                        eprintln!(
+                            "Warning: could not load 3D skybox '{}': {e}",
+                            sb_path.display()
+                        );
                         None
                     }
                 }
@@ -431,16 +437,23 @@ fn build_obj_map(
                     (None, _, _, _) => ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]),
                 };
 
-                let mut tri = Tri::new_textured(
-                    p0, p1, p2, uv0, uv1, uv2, mat.diffuse, mat.tex_id, light_u8,
-                );
+                let mut tri =
+                    Tri::new_textured(p0, p1, p2, uv0, uv1, uv2, mat.diffuse, mat.tex_id, light_u8);
                 tri.mat_flags = mat.flags;
                 tri.opacity = opacity_u8;
                 tri.scroll_uv = scroll_uv;
                 tris.push(tri);
                 if mat.flags.contains(MaterialFlags::TWO_SIDED) {
                     let mut back = Tri::new_textured(
-                        p0, p2, p1, uv0, uv2, uv1, mat.diffuse, mat.tex_id, light_u8,
+                        p0,
+                        p2,
+                        p1,
+                        uv0,
+                        uv2,
+                        uv1,
+                        mat.diffuse,
+                        mat.tex_id,
+                        light_u8,
                     );
                     back.mat_flags = mat.flags;
                     back.opacity = opacity_u8;
@@ -693,11 +706,26 @@ fn parse_slvmap(text: &str) -> SidecarMeta {
             "skybox" => {
                 // skybox <path.obj|builtin> [ox oy oz [parallax [yaw_speed_deg]]]
                 if let Some(target) = parts.next() {
-                    let ox = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                    let oy = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                    let oz = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                    let parallax = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.02);
-                    let yaw_deg = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let ox = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let oy = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let oz = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let parallax = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.02);
+                    let yaw_deg = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
                     meta.skybox = Some(SkyboxSpec {
                         target: target.to_string(),
                         origin: Vec3::new(ox, oy, oz),
@@ -716,7 +744,10 @@ fn parse_slvmap(text: &str) -> SidecarMeta {
             }
             "spawn" => {
                 if let Some(v) = nums(&mut parts, 3) {
-                    let yaw_deg = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let yaw_deg = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
                     meta.spawn = Some((Vec3::new(v[0], v[1], v[2]), yaw_deg.to_radians()));
                 }
             }
@@ -760,7 +791,9 @@ fn parse_slvmap(text: &str) -> SidecarMeta {
 }
 
 fn parse_rgb3(rest: &str) -> Option<[f32; 3]> {
-    let mut it = rest.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+    let mut it = rest
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f32>().ok());
     let r = it.next()?;
     let g = it.next().unwrap_or(r);
     let b = it.next().unwrap_or(g);
@@ -907,7 +940,10 @@ f -4 -3 -2 -1
         // 2 tris for floor + 4 tris for two-sided neon quad = 6 tris.
         assert_eq!(map.tris.len(), 6);
         assert_eq!(map.tris[0].color, [128, 153, 179]);
-        assert!(!map.lights.is_empty(), "emissive material should spawn light hint");
+        assert!(
+            !map.lights.is_empty(),
+            "emissive material should spawn light hint"
+        );
         assert!(!map.seed_points.is_empty());
     }
 
