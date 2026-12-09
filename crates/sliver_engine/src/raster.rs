@@ -1901,7 +1901,7 @@ fn project_tri(
     let sy2 = ctx.cy - v2.pos.y * iz2 * ctx.focal;
 
     let area = edge(sx0, sy0, sx1, sy1, sx2, sy2);
-    if !(area > 0.0) {
+    if area <= 0.0 || area.is_nan() {
         return None;
     }
 

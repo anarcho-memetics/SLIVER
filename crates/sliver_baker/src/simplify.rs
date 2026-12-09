@@ -441,10 +441,8 @@ fn evaluate_vertex_collapse(
             }
             worst_q = worst_q.min(q);
         }
-        if valid && worst_q.is_finite() {
-            if best_target.is_none_or(|(_, prev_q)| worst_q > prev_q) {
-                best_target = Some((vb, worst_q));
-            }
+        if valid && worst_q.is_finite() && best_target.is_none_or(|(_, prev_q)| worst_q > prev_q) {
+            best_target = Some((vb, worst_q));
         }
     }
 

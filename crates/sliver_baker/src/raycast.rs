@@ -187,11 +187,10 @@ impl Bvh {
                             Vec3::from_array(tri.v2),
                             t_min,
                             limit,
-                        ) {
-                            if hit.t < limit {
-                                limit = hit.t;
-                                best = Some((start + offset, hit.t, ()));
-                            }
+                        ) && hit.t < limit
+                        {
+                            limit = hit.t;
+                            best = Some((start + offset, hit.t, ()));
                         }
                     }
                     best
