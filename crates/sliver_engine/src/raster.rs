@@ -11,8 +11,6 @@ const SPAN_SIZE: usize = 16;
 const INV_SPAN_SIZE: f32 = 1.0 / SPAN_SIZE as f32;
 /// Minimum projected triangle count before waking worker bands.
 const MT_TRI_THRESHOLD: usize = 16;
-/// Candidates handled by one projection job. Smaller frames are projected on the calling thread.
-const PROJ_CHUNK: usize = 1024;
 /// Cap total threads (main + persistent workers) to keep band sizes L2-friendly.
 const MAX_THREADS: usize = 6;
 /// Hi-Z tile size (8x8 pixels) for per-band conservative occlusion rejection.
@@ -274,16 +272,6 @@ struct ProjectedTri {
     opacity256: u32,
 }
 
-/// Output of one projection job. Chunks are concatenated in submission order, so the result
-/// does not depend on thread scheduling.
-#[derive(Default)]
-struct ProjChunk {
-    opaque: Vec<ProjectedTri>,
-    translucent: Vec<ProjectedTri>,
-    has_sky: bool,
-    any_lit: bool,
-}
-
 /// Lazy 8x8 hierarchical-Z grid local to one horizontal band.
 /// Stores the minimum `inv_z` (`1/z`, farthest pixel) per tile so any triangle with
 /// `max_iz <= min_iz` across all covered tiles is provably occluded.
@@ -514,7 +502,6 @@ pub struct Framebuffer {
     projected: Vec<ProjectedTri>,
     trans_projected: Vec<ProjectedTri>,
     visible_indices: Vec<u32>,
-    proj_chunks: Vec<ProjChunk>,
     /// Draw order as `(depth key << 32) | triangle index`; sorting it avoids moving triangles.
     draw_order: Vec<u64>,
     strip_hiz: Vec<BandHiZ>,
@@ -573,7 +560,6 @@ impl Framebuffer {
             projected: Vec::with_capacity(1024),
             trans_projected: Vec::with_capacity(256),
             visible_indices: Vec::with_capacity(1024),
-            proj_chunks: Vec::new(),
             draw_order: Vec::with_capacity(1024),
             strip_hiz,
             strip_bins,
@@ -1102,6 +1088,8 @@ impl Framebuffer {
         } else {
             None
         };
+        let mut has_sky = false;
+        let mut any_lit = false;
         let use_sky_backdrop = self.has_sky_backdrop
             && !cfg.debug_slivers
             && self.sky_backdrop.len() == self.color.len();
@@ -1128,7 +1116,7 @@ impl Framebuffer {
         let trans_projected_vec = &mut self.trans_projected;
         projected_vec.clear();
         trans_projected_vec.clear();
-        let process_tri = |tri_idx: usize, tri: &Tri, out: &mut ProjChunk| {
+        let mut process_tri = |tri_idx: usize, tri: &Tri| {
             if let Some(row) = pvs_row
                 && !PvsData::is_tri_visible(row, tri_idx)
             {
@@ -1339,76 +1327,29 @@ impl Framebuffer {
             for c in &clipped[..count] {
                 if let Some(proj) = project_tri(c.0, c.1, c.2, &pctx, style) {
                     if tex_id == SKY_TEX {
-                        out.has_sky = true;
+                        has_sky = true;
                     }
                     if !is_unlit {
-                        out.any_lit = true;
+                        any_lit = true;
                     }
                     if matches!(blend, BlendMode::Translucent | BlendMode::Additive) {
-                        out.translucent.push(proj);
+                        trans_projected_vec.push(proj);
                     } else {
-                        out.opaque.push(proj);
+                        projected_vec.push(proj);
                     }
                 }
             }
         };
 
-        // The first output chunk reuses the frame buffers, so serial frames copy nothing.
-        let mut head = ProjChunk {
-            opaque: std::mem::take(projected_vec),
-            translucent: std::mem::take(trans_projected_vec),
-            has_sky: false,
-            any_lit: false,
-        };
-        let visible = self.visible_indices.as_slice();
-        match (bvh, self.pool.as_ref()) {
-            (Some(_), Some(pool)) if self.num_threads > 1 && visible.len() > PROJ_CHUNK => {
-                let extra = (visible.len() - 1) / PROJ_CHUNK;
-                if self.proj_chunks.len() < extra {
-                    self.proj_chunks.resize_with(extra, ProjChunk::default);
-                }
-                let chunks = &mut self.proj_chunks[..extra];
-                let process_tri = &process_tri;
-                pool.in_place_scope(|s| {
-                    let mut jobs = visible.chunks(PROJ_CHUNK);
-                    let first = jobs.next().unwrap_or_default();
-                    for (job, out) in jobs.zip(chunks.iter_mut()) {
-                        s.spawn(move |_| {
-                            out.opaque.clear();
-                            out.translucent.clear();
-                            out.has_sky = false;
-                            out.any_lit = false;
-                            for &idx in job {
-                                process_tri(idx as usize, &tris[idx as usize], out);
-                            }
-                        });
-                    }
-                    for &idx in first {
-                        process_tri(idx as usize, &tris[idx as usize], &mut head);
-                    }
-                });
-                for chunk in chunks {
-                    head.opaque.append(&mut chunk.opaque);
-                    head.translucent.append(&mut chunk.translucent);
-                    head.has_sky |= chunk.has_sky;
-                    head.any_lit |= chunk.any_lit;
-                }
+        if bvh.is_some() {
+            for &idx in &self.visible_indices {
+                process_tri(idx as usize, &tris[idx as usize]);
             }
-            (Some(_), _) => {
-                for &idx in visible {
-                    process_tri(idx as usize, &tris[idx as usize], &mut head);
-                }
-            }
-            (None, _) => {
-                for (idx, tri) in tris.iter().enumerate() {
-                    process_tri(idx, tri, &mut head);
-                }
+        } else {
+            for (idx, tri) in tris.iter().enumerate() {
+                process_tri(idx, tri);
             }
         }
-        let has_sky = head.has_sky;
-        let any_lit = head.any_lit;
-        *projected_vec = head.opaque;
-        *trans_projected_vec = head.translucent;
 
         let pending_clear = self.pending_clear.take();
         let pending_depth_clear = self.pending_depth_clear;
