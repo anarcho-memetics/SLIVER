@@ -4,7 +4,7 @@
 //! `SSECTORS`, `NODES`, `SECTORS`) plus `PLAYPAL`, flats (`F_START..F_END`), `PNAMES`,
 //! and `TEXTURE1`/`TEXTURE2`, converting them into `Vec<Tri>`, `Vec<Texture>`, and Player 1 spawn.
 
-use crate::scene::{NO_TEX, SKY_TEX, Texture, Tri};
+use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Texture, Tri};
 use sliver_math::Vec3;
 use std::collections::HashMap;
 use std::fs;
@@ -1405,6 +1405,11 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
             sec_light,
         )
     };
+    let floor_name_str = name_str(&sec.floor_tex);
+    let floor_emissive = floor_name_str.starts_with("NUKAGE")
+        || floor_name_str.starts_with("SLIME0")
+        || floor_name_str.starts_with("LAVA");
+    let floor_start = ctx.tris.len();
     let fy = sec.floor_h as f32;
     let p0_f = doom_to_sliver(poly[0].0 as f32, poly[0].1 as f32, fy);
     let uv0 = [poly[0].0 as f32, -(poly[0].1 as f32)];
@@ -1426,8 +1431,15 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
             floor_light,
         );
     }
+    if floor_emissive {
+        for t in &mut ctx.tris[floor_start..] {
+            t.mat_flags.insert(MaterialFlags::UNLIT);
+            t.mat_flags.insert(MaterialFlags::EMISSIVE);
+        }
+    }
 
     if sec.ceil_h > sec.floor_h {
+        let ceil_emissive = emissive_ceil_spec(name_str(&sec.ceil_tex)).is_some();
         let (ceil_tex_id, ceil_col, ceil_light) = if is_sky(&sec.ceil_tex) {
             (SKY_TEX, SKY_FALLBACK_COLOR, 255)
         } else {
@@ -1437,6 +1449,7 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
                 sec_light,
             )
         };
+        let ceil_start = ctx.tris.len();
         let cy = sec.ceil_h as f32;
         let p0_c = doom_to_sliver(poly[0].0 as f32, poly[0].1 as f32, cy);
         for i in 1..poly.len() - 1 {
@@ -1456,6 +1469,12 @@ fn emit_subsector_flats(ctx: &mut BspBuildCtx<'_, '_>, ss_idx: usize, mut poly: 
                 ceil_tex_id,
                 ceil_light,
             );
+        }
+        if ceil_emissive {
+            for t in &mut ctx.tris[ceil_start..] {
+                t.mat_flags.insert(MaterialFlags::UNLIT);
+                t.mat_flags.insert(MaterialFlags::EMISSIVE);
+            }
         }
 
         if let Some(&dinfo) = ctx.door_sectors.get(&sec_idx) {

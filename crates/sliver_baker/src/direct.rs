@@ -545,10 +545,8 @@ pub(crate) fn eval_point_static_rgb(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_point_with_binding(
-    binding: &VertexBinding,
-    indirect_rgb: [&[f32]; 3],
+/// Evaluates shadowed direct lights + directional sunlight/sky without graph indirect bounce.
+pub(crate) fn eval_point_direct_rgb(
     bvh: &Bvh,
     sky_bvh: Option<&Bvh>,
     lights: &[PreparedLight<'_>],
@@ -556,8 +554,6 @@ fn eval_point_with_binding(
     normal: [f32; 3],
     config: BakeConfig,
 ) -> [f32; 3] {
-    let indirect = binding.sample_rgb(indirect_rgb[0], indirect_rgb[1], indirect_rgb[2]);
-
     let ray_origin = [
         pos[0] + normal[0] * config.ray_bias,
         pos[1] + normal[1] * config.ray_bias,
@@ -584,6 +580,22 @@ fn eval_point_with_binding(
         direct_sum[1] += rgb[1];
         direct_sum[2] += rgb[2];
     }
+    direct_sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_point_with_binding(
+    binding: &VertexBinding,
+    indirect_rgb: [&[f32]; 3],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[PreparedLight<'_>],
+    pos: [f32; 3],
+    normal: [f32; 3],
+    config: BakeConfig,
+) -> [f32; 3] {
+    let indirect = binding.sample_rgb(indirect_rgb[0], indirect_rgb[1], indirect_rgb[2]);
+    let direct_sum = eval_point_direct_rgb(bvh, sky_bvh, lights, pos, normal, config);
 
     [
         direct_sum[0] + indirect[0],

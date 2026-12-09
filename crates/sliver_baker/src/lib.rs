@@ -9,6 +9,7 @@ pub mod graph;
 pub mod ini;
 pub mod lightmap;
 pub mod pvs;
+pub mod radiosity;
 pub mod raycast;
 pub mod seeder;
 pub mod slvg;

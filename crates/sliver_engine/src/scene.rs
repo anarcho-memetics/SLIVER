@@ -17,6 +17,7 @@ impl MaterialFlags {
     pub const TRANSLUCENT: Self = Self(1 << 3);
     pub const ADDITIVE: Self = Self(1 << 4);
     pub const SCROLL_UV: Self = Self(1 << 5);
+    pub const EMISSIVE: Self = Self(1 << 6);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -636,6 +637,15 @@ pub fn build_demo_room() -> Vec<Tri> {
         [124, 134, 146], // concrete walls
         [68, 76, 86],    // dark ceiling
     );
+    // Warm terracotta west wall & cool teal east wall for visible radiosity color bleeding.
+    for t in &mut tris {
+        let n = t.normal();
+        if n.x > 0.9 {
+            t.color = [182, 82, 64];
+        } else if n.x < -0.9 {
+            t.color = [64, 138, 178];
+        }
+    }
 
     // 4 symmetric pillars
     let pillar_col = [156, 148, 132];
@@ -685,15 +695,20 @@ pub fn build_demo_room() -> Vec<Tri> {
     );
 
     // --- Intentional slivers to verify sliver_math live detection (F1 / F2) ---
-    // 1) Long thin trim on the north wall: 11.8 x 0.32 -> min angle ~1.55 deg
+    // 1) Long thin emissive light bar on the north wall: 11.8 x 0.32 -> min angle ~1.55 deg
+    let trim_start = tris.len();
     push_quad(
         &mut tris,
         Vec3::new(-5.9, 3.8, -9.95),
         Vec3::new(5.9, 3.8, -9.95),
         Vec3::new(5.9, 4.12, -9.95),
         Vec3::new(-5.9, 4.12, -9.95),
-        [170, 155, 110],
+        [255, 210, 130],
     );
+    for t in &mut tris[trim_start..] {
+        t.mat_flags.insert(MaterialFlags::UNLIT);
+        t.mat_flags.insert(MaterialFlags::EMISSIVE);
+    }
     // 2) Ultra-thin baseboard on the west wall: 15.6 x 0.14 -> min angle ~0.51 deg
     push_quad(
         &mut tris,

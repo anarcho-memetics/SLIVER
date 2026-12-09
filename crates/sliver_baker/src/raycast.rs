@@ -151,20 +151,20 @@ impl Bvh {
         })
     }
 
-    /// Returns the nearest hit distance `t` in `[t_min, t_max]`, if any.
-    pub fn closest_hit(
+    /// Returns the nearest hit `(triangle_index, distance)` in `[t_min, t_max]`, if any.
+    pub fn closest_hit_tri(
         &self,
         origin: [f32; 3],
         dir: [f32; 3],
         t_min: f32,
         t_max: f32,
-    ) -> Option<f32> {
+    ) -> Option<(usize, f32)> {
         let o = Vec3::from_array(origin);
         let d = Vec3::from_array(dir);
-        let best = std::cell::Cell::new(f32::INFINITY);
+        let best = std::cell::Cell::new((usize::MAX, f32::INFINITY));
         let _ = self.inner.any_hit(o, d, t_min, t_max, |idx| {
             let tri = &self.tris[idx as usize];
-            let cur_max = best.get().min(t_max);
+            let cur_max = best.get().1.min(t_max);
             if let Some(hit) = ray_triangle_range(
                 o,
                 d,
@@ -174,12 +174,24 @@ impl Bvh {
                 t_min,
                 cur_max,
             ) {
-                best.set(hit.t);
+                best.set((idx as usize, hit.t));
             }
             false
         });
-        let t = best.get();
-        t.is_finite().then_some(t)
+        let (idx, t) = best.get();
+        (idx != usize::MAX && t.is_finite()).then_some((idx, t))
+    }
+
+    /// Returns the nearest hit distance `t` in `[t_min, t_max]`, if any.
+    pub fn closest_hit(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<f32> {
+        self.closest_hit_tri(origin, dir, t_min, t_max)
+            .map(|(_, t)| t)
     }
 
     /// Returns `true` when segment `a -> b` has an unobstructed line of sight.

@@ -84,6 +84,10 @@ impl RawMtl {
             flags.insert(MaterialFlags::SCROLL_UV);
             scroll_speed = [0.25, 0.0];
         }
+        if lower.contains("emissive") || lower.contains("glow") {
+            flags.insert(MaterialFlags::EMISSIVE);
+            flags.insert(MaterialFlags::UNLIT);
+        }
         Self {
             name,
             diffuse: [204, 204, 204],
@@ -407,8 +411,27 @@ fn build_obj_map(
             } else {
                 None
             };
-            let is_emissive = mat.emissive[0].max(mat.emissive[1]).max(mat.emissive[2]) > 0.05;
-            let light_u8 = if mat.flags.contains(MaterialFlags::UNLIT) || mat.tex_id == SKY_TEX {
+            let is_emissive = mat.emissive[0].max(mat.emissive[1]).max(mat.emissive[2]) > 0.05
+                || mat.flags.contains(MaterialFlags::EMISSIVE);
+            let mut tri_flags = mat.flags;
+            let mut tri_color = mat.diffuse;
+            if is_emissive {
+                tri_flags.insert(MaterialFlags::EMISSIVE);
+                tri_flags.insert(MaterialFlags::UNLIT);
+                if mat.tex_id == NO_TEX
+                    && tri_color[0].max(tri_color[1]).max(tri_color[2]) < 16
+                    && mat.emissive[0].max(mat.emissive[1]).max(mat.emissive[2]) > 0.05
+                {
+                    let peak = mat.emissive[0].max(mat.emissive[1]).max(mat.emissive[2]);
+                    let inv = 255.0 / peak.max(1e-4);
+                    tri_color = [
+                        (mat.emissive[0] * inv).round().clamp(0.0, 255.0) as u8,
+                        (mat.emissive[1] * inv).round().clamp(0.0, 255.0) as u8,
+                        (mat.emissive[2] * inv).round().clamp(0.0, 255.0) as u8,
+                    ];
+                }
+            }
+            let light_u8 = if tri_flags.contains(MaterialFlags::UNLIT) || mat.tex_id == SKY_TEX {
                 255
             } else {
                 200
@@ -438,24 +461,16 @@ fn build_obj_map(
                 };
 
                 let mut tri =
-                    Tri::new_textured(p0, p1, p2, uv0, uv1, uv2, mat.diffuse, mat.tex_id, light_u8);
-                tri.mat_flags = mat.flags;
+                    Tri::new_textured(p0, p1, p2, uv0, uv1, uv2, tri_color, mat.tex_id, light_u8);
+                tri.mat_flags = tri_flags;
                 tri.opacity = opacity_u8;
                 tri.scroll_uv = scroll_uv;
                 tris.push(tri);
-                if mat.flags.contains(MaterialFlags::TWO_SIDED) {
+                if tri_flags.contains(MaterialFlags::TWO_SIDED) {
                     let mut back = Tri::new_textured(
-                        p0,
-                        p2,
-                        p1,
-                        uv0,
-                        uv2,
-                        uv1,
-                        mat.diffuse,
-                        mat.tex_id,
-                        light_u8,
+                        p0, p2, p1, uv0, uv2, uv1, tri_color, mat.tex_id, light_u8,
                     );
-                    back.mat_flags = mat.flags;
+                    back.mat_flags = tri_flags;
                     back.opacity = opacity_u8;
                     back.scroll_uv = scroll_uv;
                     tris.push(back);
@@ -629,6 +644,10 @@ fn parse_mtl_str(text: &str) -> Vec<RawMtl> {
                     && let Some(rgb) = parse_rgb3(rest)
                 {
                     m.emissive = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+                    if m.emissive[0].max(m.emissive[1]).max(m.emissive[2]) > 0.05 {
+                        m.flags.insert(MaterialFlags::EMISSIVE);
+                        m.flags.insert(MaterialFlags::UNLIT);
+                    }
                 }
             }
             "d" => {

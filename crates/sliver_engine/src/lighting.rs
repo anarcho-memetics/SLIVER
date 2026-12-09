@@ -13,9 +13,10 @@ use sliver_baker::dynamic::{BfsConfig, evaluate_vertex_rgb_u8};
 use sliver_baker::graph::{DynamicLayer, LightGraph};
 use sliver_baker::ini::LightProfile;
 use sliver_baker::lightmap::{
-    LightmapAtlas, LightmapConfig, LightmapTriInput, bake_lightmap_atlas, inset_toward,
+    LightmapAtlas, LightmapConfig, LightmapTriInput, bake_lightmap_atlas_radiosity, inset_toward,
     resolve_chart_sample_pos, surface_basis,
 };
+use sliver_baker::radiosity::RadiosityConfig;
 use sliver_baker::raycast::{Bvh, Triangle};
 use sliver_baker::seeder::{SeedConfig, seed_light_graph};
 use sliver_baker::subdivide::{SubdivConfig, SubdivTriangle, SubdivVertex, subdivide_mesh};
@@ -887,13 +888,35 @@ impl SceneLighting {
             bake_cfg,
         );
 
+        const EMISSIVE_RADIOSITY_GAIN: f32 = 3.0;
+        let sky_emit = bake_cfg.sun.map_or([0.0; 3], |sun| {
+            let s = sun.sky_intensity * 1.8;
+            [
+                sun.sky_color[0] * s,
+                sun.sky_color[1] * s,
+                sun.sky_color[2] * s,
+            ]
+        });
+        let tri_albedo = compute_tri_albedos(&render_tris, textures);
         let mut lm_inputs = Vec::with_capacity(render_tris.len());
-        for tri in &render_tris {
+        for (tri_idx, tri) in render_tris.iter().enumerate() {
             let n = tri.normal();
             let floor = if is_wad {
-                ambient_floor + 0.10 * (tri.light as f32 / 255.0)
+                ambient_floor + 0.04 * (tri.light as f32 / 255.0)
             } else {
                 ambient_floor
+            };
+            let emissive = if tri.mat_flags.contains(MaterialFlags::EMISSIVE) {
+                let a = tri_albedo[tri_idx];
+                [
+                    a[0] * EMISSIVE_RADIOSITY_GAIN,
+                    a[1] * EMISSIVE_RADIOSITY_GAIN,
+                    a[2] * EMISSIVE_RADIOSITY_GAIN,
+                ]
+            } else if tri.tex_id == SKY_TEX {
+                sky_emit
+            } else {
+                [0.0; 3]
             };
             lm_inputs.push(LightmapTriInput {
                 p: [
@@ -903,21 +926,56 @@ impl SceneLighting {
                 ],
                 normal: [n.x, n.y, n.z],
                 ambient_floor: floor,
+                emissive,
                 skip: tri.tex_id == SKY_TEX
                     || tri.mat_flags.contains(MaterialFlags::UNLIT)
                     || tri.mat_flags.contains(MaterialFlags::ADDITIVE),
             });
         }
-        let atlas = bake_lightmap_atlas(
+        #[allow(unused_mut)]
+        let mut rad_cfg = RadiosityConfig::default();
+        #[cfg(not(test))]
+        if let Ok(val) = std::env::var("SLIVER_RADIOSITY") {
+            use sliver_baker::radiosity::RadiosityMode;
+            rad_cfg.mode = match val.trim().to_ascii_lowercase().as_str() {
+                "off" | "0" | "legacy" => RadiosityMode::LegacyGraph,
+                "direct" => RadiosityMode::DirectOnly,
+                "only" | "indirect" => RadiosityMode::IndirectOnly,
+                _ => RadiosityMode::Combined,
+            };
+        }
+        #[cfg(not(test))]
+        let rad_t0 = std::time::Instant::now();
+        let (atlas, rad_stats) = bake_lightmap_atlas_radiosity(
             &lm_inputs,
-            &graph,
+            &tri_albedo,
+            &mut graph,
             &indirect,
             &bvh,
             sky_bvh.as_ref(),
             lights,
             bake_cfg,
             LightmapConfig::default(),
+            rad_cfg,
         );
+        #[cfg(not(test))]
+        eprintln!(
+            "[BAKE] radiosity ({:?}): {} patches ({} emitters), {} links, {} bounces | ind avg=({:.2},{:.2},{:.2}) max=({:.2},{:.2},{:.2}) in {:.2}s",
+            rad_cfg.mode,
+            rad_stats.num_patches,
+            rad_stats.num_emitters,
+            rad_stats.num_links,
+            rad_stats.bounces_run,
+            rad_stats.avg_indirect[0],
+            rad_stats.avg_indirect[1],
+            rad_stats.avg_indirect[2],
+            rad_stats.max_indirect[0],
+            rad_stats.max_indirect[1],
+            rad_stats.max_indirect[2],
+            rad_t0.elapsed().as_secs_f32(),
+        );
+        #[cfg(test)]
+        let _ = rad_stats;
 
         let (tri_uvert, uvert_count) = build_unique_vertex_map(&render_tris);
         let dyn_layer = DynamicLayer::new(graph.num_nodes());
@@ -946,7 +1004,6 @@ impl SceneLighting {
         );
 
         let world_bvh = raycast::build_scene_bvh(&render_tris);
-        let tri_albedo = compute_tri_albedos(&render_tris, textures);
         let env = build_graph_env(&graph, &render_tris, &world_bvh, &tri_albedo);
         let gi = ReactiveGiState::new(&graph, env, &baked_tris, tri_albedo);
 

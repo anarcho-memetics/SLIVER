@@ -60,7 +60,7 @@ impl BakedScene {
                 &world.textures,
                 &lights,
                 &seeds,
-                0.06,
+                0.03,
                 6.0,
                 false,
             );
@@ -72,7 +72,7 @@ impl BakedScene {
                 &world.textures,
                 &lights,
                 &seeds,
-                0.04,
+                0.02,
                 8.0,
                 true,
             );

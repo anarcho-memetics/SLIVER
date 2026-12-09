@@ -1,10 +1,14 @@
 //! Offline static lightmap atlas baker (100% safe Rust, parallel via `std::thread::scope`).
 
 use crate::direct::{
-    BakeConfig, StaticLight, eval_point_static_rgb, prepare_lights, quantize_light_u8,
-    soft_compress_rgb,
+    BakeConfig, StaticLight, eval_point_direct_rgb, eval_point_static_rgb, prepare_lights,
+    quantize_light_u8, soft_compress_rgb,
 };
 use crate::graph::LightGraph;
+use crate::radiosity::{
+    RadiosityConfig, RadiosityMode, RadiosityStats, extract_chart_patches,
+    reconstruct_chart_indirect, solve_and_project_radiosity,
+};
 use crate::raycast::{Bvh, dot3, sub3};
 
 /// Sentinel UV coordinate marking triangles without a lightmap chart (e.g. sky or degenerate).
@@ -25,8 +29,10 @@ const RGSS_OFFSETS: [(f32, f32); 4] = [
 pub struct LightmapTriInput {
     pub p: [[f32; 3]; 3],
     pub normal: [f32; 3],
-    /// Per-triangle additive ambient floor (e.g. base ambient + WAD sector light).
+    /// Per-triangle additive ambient floor (e.g. base ambient + sector light).
     pub ambient_floor: f32,
+    /// Linear RGB area emission for offline radiosity (works even when `skip` is true).
+    pub emissive: [f32; 3],
     /// When true, skips atlas allocation and writes `UNMAPPED_LM_UV`.
     pub skip: bool,
 }
@@ -66,33 +72,25 @@ pub struct LightmapAtlas {
     pub tri_uvs: Vec<[[f32; 2]; 3]>,
 }
 
-struct ChartPlan {
-    tri_idx: usize,
-    chart_w: usize,
-    chart_h: usize,
-    ox: usize,
-    oy: usize,
-    u_origin: f32,
-    v_origin: f32,
-    step_u: f32,
-    step_v: f32,
-    t_axis: [f32; 3],
-    b_axis: [f32; 3],
-    tri_uv2d: [[f32; 2]; 3],
+pub(crate) struct ChartPlan {
+    pub(crate) tri_idx: usize,
+    pub(crate) chart_w: usize,
+    pub(crate) chart_h: usize,
+    pub(crate) ox: usize,
+    pub(crate) oy: usize,
+    pub(crate) u_origin: f32,
+    pub(crate) v_origin: f32,
+    pub(crate) step_u: f32,
+    pub(crate) step_v: f32,
+    pub(crate) t_axis: [f32; 3],
+    pub(crate) b_axis: [f32; 3],
+    pub(crate) tri_uv2d: [[f32; 2]; 3],
 }
 
-/// Packs and bakes a static lightmap atlas in parallel across CPU cores.
-#[allow(clippy::too_many_arguments)]
-pub fn bake_lightmap_atlas(
-    tris: &[LightmapTriInput],
-    graph: &LightGraph,
-    indirect_nodes: &[[f32; 3]],
-    bvh: &Bvh,
-    sky_bvh: Option<&Bvh>,
-    lights: &[StaticLight],
-    bake_cfg: BakeConfig,
-    lm_cfg: LightmapConfig,
-) -> LightmapAtlas {
+type PackedPlans = (usize, usize, Vec<ChartPlan>, Vec<[[f32; 2]; 3]>);
+pub(crate) type ChartDirectSamples = (Vec<[f32; 3]>, Vec<[f32; 3]>);
+
+fn build_and_pack_charts(tris: &[LightmapTriInput], lm_cfg: LightmapConfig) -> PackedPlans {
     let atlas_w = lm_cfg.atlas_width.max(64).next_power_of_two();
     let max_in = lm_cfg.max_chart_dim.clamp(2, atlas_w - 2);
     let luxel_size = lm_cfg.luxel_size.max(0.05);
@@ -149,12 +147,7 @@ pub fn bake_lightmap_atlas(
     }
 
     if plans.is_empty() {
-        return LightmapAtlas {
-            width: atlas_w,
-            height: 1,
-            luxels: vec![0; atlas_w],
-            tri_uvs: vec![UNMAPPED_LM_UV; tris.len()],
-        };
+        return (atlas_w, 1, plans, vec![UNMAPPED_LM_UV; tris.len()]);
     }
 
     // Shelf-pack sorted by chart height descending for tight atlas utilization.
@@ -192,6 +185,55 @@ pub fn bake_lightmap_atlas(
         tri_uvs[plan.tri_idx] = uvs;
     }
 
+    (atlas_w, atlas_h, plans, tri_uvs)
+}
+
+fn assemble_atlas(
+    plans: &[ChartPlan],
+    chart_pixels: &[Vec<u32>],
+    atlas_w: usize,
+    atlas_h: usize,
+    tri_uvs: Vec<[[f32; 2]; 3]>,
+) -> LightmapAtlas {
+    let mut luxels = vec![0u32; atlas_w * atlas_h];
+    for (plan, pixels) in plans.iter().zip(chart_pixels) {
+        for ly in 0..plan.chart_h {
+            let src_off = ly * plan.chart_w;
+            let dst_off = (plan.oy + ly) * atlas_w + plan.ox;
+            luxels[dst_off..dst_off + plan.chart_w]
+                .copy_from_slice(&pixels[src_off..src_off + plan.chart_w]);
+        }
+    }
+    LightmapAtlas {
+        width: atlas_w,
+        height: atlas_h,
+        luxels,
+        tri_uvs,
+    }
+}
+
+/// Packs and bakes a static lightmap atlas in parallel across CPU cores.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_lightmap_atlas(
+    tris: &[LightmapTriInput],
+    graph: &LightGraph,
+    indirect_nodes: &[[f32; 3]],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[StaticLight],
+    bake_cfg: BakeConfig,
+    lm_cfg: LightmapConfig,
+) -> LightmapAtlas {
+    let (atlas_w, atlas_h, plans, tri_uvs) = build_and_pack_charts(tris, lm_cfg);
+    if plans.is_empty() {
+        return LightmapAtlas {
+            width: atlas_w,
+            height: 1,
+            luxels: vec![0; atlas_w],
+            tri_uvs,
+        };
+    }
+
     let n = graph.num_nodes();
     assert_eq!(
         indirect_nodes.len(),
@@ -225,15 +267,22 @@ pub fn bake_lightmap_atlas(
         {
             s.spawn(move || {
                 for (plan, dst) in plan_chunk.iter().zip(out_chunk.iter_mut()) {
-                    *dst = bake_single_chart(
+                    let tri = &tris[plan.tri_idx];
+                    let (aa_rgb, sample_pos) = bake_chart_direct_and_aa(
                         plan,
-                        &tris[plan.tri_idx],
-                        graph,
-                        ind,
+                        tri,
+                        Some((graph, ind)),
                         bvh,
                         sky_bvh,
                         prepared_ref,
                         bake_cfg,
+                    );
+                    *dst = smooth_and_pack_chart(
+                        plan,
+                        tri,
+                        &aa_rgb,
+                        &sample_pos,
+                        bvh,
                         lm_cfg.soft_threshold,
                     );
                 }
@@ -241,40 +290,197 @@ pub fn bake_lightmap_atlas(
         }
     });
 
-    let mut luxels = vec![0u32; atlas_w * atlas_h];
-    for (plan, pixels) in plans.iter().zip(&chart_pixels) {
-        for ly in 0..plan.chart_h {
-            let src_off = ly * plan.chart_w;
-            let dst_off = (plan.oy + ly) * atlas_w + plan.ox;
-            luxels[dst_off..dst_off + plan.chart_w]
-                .copy_from_slice(&pixels[src_off..src_off + plan.chart_w]);
-        }
+    assemble_atlas(&plans, &chart_pixels, atlas_w, atlas_h, tri_uvs)
+}
+
+/// Packs and bakes a static lightmap atlas with multi-bounce diffuse patch radiosity,
+/// updating `graph.l_fixed_{r,g,b}` so dynamic entities and doors match the radiosity color bleed.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_lightmap_atlas_radiosity(
+    tris: &[LightmapTriInput],
+    tri_albedos: &[[f32; 3]],
+    graph: &mut LightGraph,
+    old_indirect_nodes: &[[f32; 3]],
+    bvh: &Bvh,
+    sky_bvh: Option<&Bvh>,
+    lights: &[StaticLight],
+    bake_cfg: BakeConfig,
+    lm_cfg: LightmapConfig,
+    rad_cfg: RadiosityConfig,
+) -> (LightmapAtlas, RadiosityStats) {
+    if !rad_cfg.enabled || rad_cfg.mode == RadiosityMode::LegacyGraph {
+        let atlas = bake_lightmap_atlas(
+            tris,
+            graph,
+            old_indirect_nodes,
+            bvh,
+            sky_bvh,
+            lights,
+            bake_cfg,
+            lm_cfg,
+        );
+        return (atlas, RadiosityStats::default());
     }
 
-    LightmapAtlas {
-        width: atlas_w,
-        height: atlas_h,
-        luxels,
-        tri_uvs,
+    let (atlas_w, atlas_h, plans, tri_uvs) = build_and_pack_charts(tris, lm_cfg);
+    if plans.is_empty() {
+        return (
+            LightmapAtlas {
+                width: atlas_w,
+                height: 1,
+                luxels: vec![0; atlas_w],
+                tri_uvs,
+            },
+            RadiosityStats::default(),
+        );
     }
+
+    let prepared = prepare_lights(lights, bvh);
+    let prepared_ref = prepared.as_slice();
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(plans.len().max(1));
+    let chunk_size = plans.len().div_ceil(threads);
+
+    // Stage 1: direct lighting + adaptive 2x2 RGSS on shadow edges (no graph indirect yet).
+    let mut chart_direct: Vec<ChartDirectSamples> = vec![(Vec::new(), Vec::new()); plans.len()];
+    std::thread::scope(|s| {
+        for (plan_chunk, out_chunk) in plans
+            .chunks(chunk_size)
+            .zip(chart_direct.chunks_mut(chunk_size))
+        {
+            s.spawn(move || {
+                for (plan, dst) in plan_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *dst = bake_chart_direct_and_aa(
+                        plan,
+                        &tris[plan.tri_idx],
+                        None,
+                        bvh,
+                        sky_bvh,
+                        prepared_ref,
+                        bake_cfg,
+                    );
+                }
+            });
+        }
+    });
+
+    if rad_cfg.mode == RadiosityMode::DirectOnly {
+        let mut chart_pixels: Vec<Vec<u32>> = vec![Vec::new(); plans.len()];
+        std::thread::scope(|s| {
+            for ((plan_chunk, direct_chunk), out_chunk) in plans
+                .chunks(chunk_size)
+                .zip(chart_direct.chunks(chunk_size))
+                .zip(chart_pixels.chunks_mut(chunk_size))
+            {
+                s.spawn(move || {
+                    for ((plan, (aa_rgb, sample_pos)), dst) in plan_chunk
+                        .iter()
+                        .zip(direct_chunk.iter())
+                        .zip(out_chunk.iter_mut())
+                    {
+                        *dst = smooth_and_pack_chart(
+                            plan,
+                            &tris[plan.tri_idx],
+                            aa_rgb,
+                            sample_pos,
+                            bvh,
+                            lm_cfg.soft_threshold,
+                        );
+                    }
+                });
+            }
+        });
+        for (i, ind) in old_indirect_nodes.iter().enumerate() {
+            graph.l_fixed_r[i] = (graph.l_fixed_r[i] - ind[0]).max(0.0);
+            graph.l_fixed_g[i] = (graph.l_fixed_g[i] - ind[1]).max(0.0);
+            graph.l_fixed_b[i] = (graph.l_fixed_b[i] - ind[2]).max(0.0);
+        }
+        return (
+            assemble_atlas(&plans, &chart_pixels, atlas_w, atlas_h, tri_uvs),
+            RadiosityStats::default(),
+        );
+    }
+
+    // Stage 2: extract surface patches (+ skipped emissive area lights), solve radiosity, and sync LightGraph.
+    let extracted = extract_chart_patches(&plans, tris, tri_albedos, &chart_direct, rad_cfg);
+    let luxel_size = lm_cfg.luxel_size.max(0.05);
+    let solution = solve_and_project_radiosity(
+        &plans,
+        tris,
+        &extracted,
+        bvh,
+        graph,
+        old_indirect_nodes,
+        luxel_size,
+        rad_cfg,
+    );
+
+    // Stage 3: reconstruct smooth bilinear indirect per luxel, combine (or isolate), filter & pack.
+    let indirect_only = rad_cfg.mode == RadiosityMode::IndirectOnly;
+    let mut chart_pixels: Vec<Vec<u32>> = vec![Vec::new(); plans.len()];
+    let indirect_ref = solution.indirect.as_slice();
+    let grids_ref = extracted.grids.as_slice();
+    std::thread::scope(|s| {
+        for (((plan_chunk, grid_chunk), direct_chunk), out_chunk) in plans
+            .chunks(chunk_size)
+            .zip(grids_ref.chunks(chunk_size))
+            .zip(chart_direct.chunks(chunk_size))
+            .zip(chart_pixels.chunks_mut(chunk_size))
+        {
+            s.spawn(move || {
+                for (((plan, grid), (aa_rgb, sample_pos)), dst) in plan_chunk
+                    .iter()
+                    .zip(grid_chunk.iter())
+                    .zip(direct_chunk.iter())
+                    .zip(out_chunk.iter_mut())
+                {
+                    let ind_luxels =
+                        reconstruct_chart_indirect(grid, indirect_ref, plan.chart_w, plan.chart_h);
+                    let mut tri_pack = tris[plan.tri_idx];
+                    let combined: Vec<[f32; 3]> = if indirect_only {
+                        tri_pack.ambient_floor = 0.0;
+                        ind_luxels
+                    } else {
+                        aa_rgb
+                            .iter()
+                            .zip(ind_luxels.iter())
+                            .map(|(d, ind)| [d[0] + ind[0], d[1] + ind[1], d[2] + ind[2]])
+                            .collect()
+                    };
+                    *dst = smooth_and_pack_chart(
+                        plan,
+                        &tri_pack,
+                        &combined,
+                        sample_pos,
+                        bvh,
+                        lm_cfg.soft_threshold,
+                    );
+                }
+            });
+        }
+    });
+
+    (
+        assemble_atlas(&plans, &chart_pixels, atlas_w, atlas_h, tri_uvs),
+        solution.stats,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake_single_chart(
+fn bake_chart_direct_and_aa(
     plan: &ChartPlan,
     tri: &LightmapTriInput,
-    graph: &LightGraph,
-    indirect_rgb: [&[f32]; 3],
+    graph_indirect: Option<(&LightGraph, [&[f32]; 3])>,
     bvh: &Bvh,
     sky_bvh: Option<&Bvh>,
     lights: &[crate::direct::PreparedLight<'_>],
     bake_cfg: BakeConfig,
-    soft_threshold: f32,
-) -> Vec<u32> {
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
     let w = plan.chart_w;
     let h = plan.chart_h;
     let total = w * h;
-    let mut out = vec![0u32; total];
     let centroid = [
         (tri.p[0][0] + tri.p[1][0] + tri.p[2][0]) * (1.0 / 3.0),
         (tri.p[0][1] + tri.p[1][1] + tri.p[2][1]) * (1.0 / 3.0),
@@ -286,6 +492,23 @@ fn bake_single_chart(
     let lift = 0.025f32;
     let mut raw_rgb = vec![[0.0f32; 3]; total];
     let mut sample_pos = vec![[0.0f32; 3]; total];
+
+    let eval_pt = |p: [f32; 3]| -> [f32; 3] {
+        if let Some((graph, indirect_rgb)) = graph_indirect {
+            eval_point_static_rgb(
+                graph,
+                indirect_rgb,
+                bvh,
+                sky_bvh,
+                lights,
+                p,
+                tri.normal,
+                bake_cfg,
+            )
+        } else {
+            eval_point_direct_rgb(bvh, sky_bvh, lights, p, tri.normal, bake_cfg)
+        }
+    };
 
     // Pass 1: base center evaluation per luxel.
     for ly in 0..h {
@@ -306,19 +529,8 @@ fn bake_single_chart(
                 max_extrap,
                 bvh,
             );
-
-            let rgb = eval_point_static_rgb(
-                graph,
-                indirect_rgb,
-                bvh,
-                sky_bvh,
-                lights,
-                sample_p,
-                tri.normal,
-                bake_cfg,
-            );
             sample_pos[row_off + lx] = sample_p;
-            raw_rgb[row_off + lx] = rgb;
+            raw_rgb[row_off + lx] = eval_pt(sample_p);
         }
     }
 
@@ -376,16 +588,7 @@ fn bake_single_chart(
                     sub_p[2] + tri.normal[2] * lift,
                 ];
                 let s_rgb = if seg_clear(bvh, lifted_c, lifted_s) {
-                    eval_point_static_rgb(
-                        graph,
-                        indirect_rgb,
-                        bvh,
-                        sky_bvh,
-                        lights,
-                        sub_p,
-                        tri.normal,
-                        bake_cfg,
-                    )
+                    eval_pt(sub_p)
                 } else {
                     c_rgb
                 };
@@ -396,6 +599,22 @@ fn bake_single_chart(
             aa_rgb[idx] = [acc[0] * 0.2, acc[1] * 0.2, acc[2] * 0.2];
         }
     }
+
+    (aa_rgb, sample_pos)
+}
+
+fn smooth_and_pack_chart(
+    plan: &ChartPlan,
+    tri: &LightmapTriInput,
+    aa_rgb: &[[f32; 3]],
+    sample_pos: &[[f32; 3]],
+    bvh: &Bvh,
+    soft_threshold: f32,
+) -> Vec<u32> {
+    let w = plan.chart_w;
+    let h = plan.chart_h;
+    let lift = 0.025f32;
+    let mut out = vec![0u32; w * h];
 
     // Pass 3: visibility-guarded 3x3 smoothing in linear space, then soft-compress & pack.
     for ly in 0..h {
@@ -636,12 +855,14 @@ mod tests {
                 p: [[-4.0, 0.0, -4.0], [-4.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
                 normal: [0.0, 1.0, 0.0],
                 ambient_floor: 0.02,
+                emissive: [0.0; 3],
                 skip: false,
             },
             LightmapTriInput {
                 p: [[-4.0, 0.0, -4.0], [4.0, 0.0, 4.0], [4.0, 0.0, -4.0]],
                 normal: [0.0, 1.0, 0.0],
                 ambient_floor: 0.02,
+                emissive: [0.0; 3],
                 skip: false,
             },
         ];
@@ -715,12 +936,14 @@ mod tests {
                 p: [[-4.0, 0.0, -4.0], [-4.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
                 normal: [0.0, 1.0, 0.0],
                 ambient_floor: 0.02,
+                emissive: [0.0; 3],
                 skip: false,
             },
             LightmapTriInput {
                 p: [[-4.0, 0.0, -4.0], [4.0, 0.0, 4.0], [4.0, 0.0, -4.0]],
                 normal: [0.0, 1.0, 0.0],
                 ambient_floor: 0.02,
+                emissive: [0.0; 3],
                 skip: false,
             },
         ];
