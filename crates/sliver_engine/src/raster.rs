@@ -9,6 +9,25 @@ use std::thread;
 /// Perspective-correct texture span length in pixels (Quake-style 16 px subdivision).
 const SPAN_SIZE: usize = 16;
 const INV_SPAN_SIZE: f32 = 1.0 / SPAN_SIZE as f32;
+/// Precomputed `1.0 / steps` for short spans (`chunk in 2..=SPAN_SIZE`) to avoid per-span `f32` div.
+const INV_STEPS: [f32; SPAN_SIZE] = [
+    0.0,
+    1.0,
+    1.0 / 2.0,
+    1.0 / 3.0,
+    1.0 / 4.0,
+    1.0 / 5.0,
+    1.0 / 6.0,
+    1.0 / 7.0,
+    1.0 / 8.0,
+    1.0 / 9.0,
+    1.0 / 10.0,
+    1.0 / 11.0,
+    1.0 / 12.0,
+    1.0 / 13.0,
+    1.0 / 14.0,
+    1.0 / 15.0,
+];
 /// Minimum projected triangle count before waking worker bands.
 const MT_TRI_THRESHOLD: usize = 16;
 /// Cap total threads (main + persistent workers) to keep band sizes L2-friendly.
@@ -170,9 +189,13 @@ struct ProjCtx {
     cx: f32,
     cy: f32,
     focal: f32,
+    inv_focal: f32,
     fog_enabled: bool,
     fog_start: f32,
     fl_inv_range: f32,
+    fl_range_sq: f32,
+    fl_cos_outer_sq: f32,
+    fl_has_cone: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +236,15 @@ struct SkyLut {
 }
 
 #[derive(Clone, Copy)]
+struct TriBounds {
+    min_x: u16,
+    max_x: u16,
+    min_y: u16,
+    max_y: u16,
+    max_iz: f32,
+}
+
+#[derive(Clone, Copy)]
 struct ProjectedTri {
     min_x: usize,
     max_x: usize,
@@ -221,13 +253,10 @@ struct ProjectedTri {
     e0_base: f32,
     e1_base: f32,
     e2_base: f32,
-    dx0: f32,
     dy0: f32,
     inv_dx0: f32,
-    dx1: f32,
     dy1: f32,
     inv_dx1: f32,
-    dx2: f32,
     dy2: f32,
     inv_dx2: f32,
     iz_base: f32,
@@ -335,11 +364,15 @@ impl BandHiZ {
             let row_off = ty * self.tiles_x;
             for tx in tx0..=tx1 {
                 let tidx = row_off + tx;
-                if self.dirty[tidx] != 0 {
-                    self.recompute_tile(inv_z, width, band_rows, tx, ty, tidx);
-                }
                 if tri_max_iz > self.min_iz[tidx] {
-                    return false;
+                    if self.dirty[tidx] != 0 {
+                        self.recompute_tile(inv_z, width, band_rows, tx, ty, tidx);
+                        if tri_max_iz > self.min_iz[tidx] {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
                 }
             }
         }
@@ -361,16 +394,30 @@ impl BandHiZ {
         let py1 = (py0 + HIZ_TILE).min(band_rows);
 
         let mut min_v = f32::INFINITY;
-        for ly in py0..py1 {
-            let row = &inv_z[ly * width + px0..ly * width + px1];
-            for &z in row {
-                if z < min_v {
-                    min_v = z;
+        if px1 - px0 == HIZ_TILE {
+            for ly in py0..py1 {
+                let base = ly * width + px0;
+                let r = &inv_z[base..base + HIZ_TILE];
+                let m0 = r[0].min(r[1]).min(r[2].min(r[3]));
+                let m1 = r[4].min(r[5]).min(r[6].min(r[7]));
+                let row_min = m0.min(m1);
+                if row_min <= 0.0 {
+                    self.min_iz[tidx] = 0.0;
+                    self.dirty[tidx] = 0;
+                    return;
                 }
+                min_v = min_v.min(row_min);
             }
-            if min_v <= 0.0 {
-                min_v = 0.0;
-                break;
+        } else {
+            for ly in py0..py1 {
+                let row = &inv_z[ly * width + px0..ly * width + px1];
+                for &z in row {
+                    min_v = min_v.min(z);
+                }
+                if min_v <= 0.0 {
+                    min_v = 0.0;
+                    break;
+                }
             }
         }
         self.min_iz[tidx] = if min_v.is_finite() { min_v } else { 0.0 };
@@ -397,6 +444,7 @@ struct LightmapView<'a> {
 #[derive(Clone, Copy)]
 struct RasterCtx<'a> {
     projected: &'a [ProjectedTri],
+    projected_bounds: &'a [TriBounds],
     trans_projected: &'a [ProjectedTri],
     textures: &'a [Texture],
     sky_lut: &'a SkyLut,
@@ -504,6 +552,9 @@ pub struct Framebuffer {
     visible_indices: Vec<u32>,
     /// Draw order as `(depth key << 32) | triangle index`; sorting it avoids moving triangles.
     draw_order: Vec<u64>,
+    order_tmp: Vec<u64>,
+    projected_bounds: Vec<TriBounds>,
+    phase1_scratch: Vec<(Vec<ProjectedTri>, Vec<ProjectedTri>)>,
     strip_hiz: Vec<BandHiZ>,
     strip_bins: Vec<Vec<u32>>,
     strip_trans_bins: Vec<Vec<u32>>,
@@ -561,6 +612,11 @@ impl Framebuffer {
             trans_projected: Vec::with_capacity(256),
             visible_indices: Vec::with_capacity(1024),
             draw_order: Vec::with_capacity(1024),
+            order_tmp: Vec::with_capacity(1024),
+            projected_bounds: Vec::with_capacity(1024),
+            phase1_scratch: (0..num_threads.saturating_sub(1))
+                .map(|_| (Vec::with_capacity(512), Vec::with_capacity(64)))
+                .collect(),
             strip_hiz,
             strip_bins,
             strip_trans_bins,
@@ -1074,9 +1130,13 @@ impl Framebuffer {
             cx: wf * 0.5,
             cy: hf * 0.5,
             focal,
+            inv_focal: 1.0 / focal,
             fog_enabled: fog.enabled,
             fog_start: fog.start,
             fl_inv_range: flashlight.inv_range,
+            fl_range_sq: flashlight.range_sq,
+            fl_cos_outer_sq: flashlight.cos_outer_sq,
+            fl_has_cone: flashlight.cos_outer > 0.0,
         };
 
         let active_sky_tex = if cfg.textures_enabled && !cfg.debug_slivers {
@@ -1112,242 +1172,156 @@ impl Framebuffer {
             bvh.query_frustum(&frustum, &mut self.visible_indices);
         }
 
-        let projected_vec = &mut self.projected;
-        let trans_projected_vec = &mut self.trans_projected;
-        projected_vec.clear();
-        trans_projected_vec.clear();
-        let mut process_tri = |tri_idx: usize, tri: &Tri| {
-            if let Some(row) = pvs_row
-                && !PvsData::is_tri_visible(row, tri_idx)
-            {
-                return;
-            }
+        self.projected.clear();
+        self.trans_projected.clear();
 
-            let n = tri.normal();
-            // World-space backface culling
-            if n.dot(cam.pos - tri.p0) <= 0.0 {
-                return;
-            }
-
-            let (du_scroll, dv_scroll) = if tri.mat_flags.contains(MaterialFlags::SCROLL_UV)
-                && !cfg.debug_slivers
-                && tri.tex_id != NO_TEX
-                && tri.tex_id != SKY_TEX
-                && (tri.tex_id as usize) < textures.len()
-            {
-                let t = &textures[tri.tex_id as usize];
-                let [sx, sy] = if tri.scroll_uv == [0, 0] {
-                    [8i8, 0i8]
-                } else {
-                    tri.scroll_uv
-                };
-                let su = (f32::from(sx) * (1.0 / 32.0) * time_sec).rem_euclid(1.0) * t.width as f32;
-                let sv =
-                    (f32::from(sy) * (1.0 / 32.0) * time_sec).rem_euclid(1.0) * t.height as f32;
-                (su, sv)
-            } else {
-                (0.0, 0.0)
-            };
-
-            let v0 = ClipVert {
-                pos: cam.world_to_view(tri.p0, right, up, forward),
-                uv: [tri.uv0[0] + du_scroll, tri.uv0[1] + dv_scroll],
-                lm_uv: tri.lm_uv[0],
-                rgb: vlight_to_f32(tri.vlight[0]),
-            };
-            let v1 = ClipVert {
-                pos: cam.world_to_view(tri.p1, right, up, forward),
-                uv: [tri.uv1[0] + du_scroll, tri.uv1[1] + dv_scroll],
-                lm_uv: tri.lm_uv[1],
-                rgb: vlight_to_f32(tri.vlight[1]),
-            };
-            let v2 = ClipVert {
-                pos: cam.world_to_view(tri.p2, right, up, forward),
-                uv: [tri.uv2[0] + du_scroll, tri.uv2[1] + dv_scroll],
-                lm_uv: tri.lm_uv[2],
-                rgb: vlight_to_f32(tri.vlight[2]),
-            };
-
-            let (clipped, count) = clip_near(v0, v1, v2, cam.near);
-            if count == 0 {
-                return;
-            }
-
-            let ndotl = n.dot(cfg.light_dir).max(0.0);
-            let is_sky_tri = tri.tex_id == SKY_TEX && !cfg.debug_slivers;
-            let tex_id = if is_sky_tri {
-                if use_sky_backdrop || active_sky_tex.is_some() {
-                    SKY_TEX
-                } else {
-                    NO_TEX
-                }
-            } else if cfg.textures_enabled
-                && !cfg.debug_slivers
-                && tri.tex_id != NO_TEX
-                && (tri.tex_id as usize) < textures.len()
-            {
-                tri.tex_id
-            } else {
-                NO_TEX
-            };
-
-            let blend = if is_sky_tri || cfg.debug_slivers {
-                BlendMode::Opaque
-            } else if tri.mat_flags.contains(MaterialFlags::ADDITIVE) {
-                BlendMode::Additive
-            } else if tri.mat_flags.contains(MaterialFlags::TRANSLUCENT) || tri.opacity < 255 {
-                BlendMode::Translucent
-            } else if tri.mat_flags.contains(MaterialFlags::MASKED)
-                && tex_id != NO_TEX
-                && textures[tex_id as usize].has_alpha
-            {
-                BlendMode::Masked
-            } else {
-                BlendMode::Opaque
-            };
-            let is_unlit = !cfg.debug_slivers
-                && (tri.mat_flags.contains(MaterialFlags::UNLIT) || blend == BlendMode::Additive);
-            let opacity256 = u32::from(tri.opacity) + (u32::from(tri.opacity) >> 7);
-            if matches!(blend, BlendMode::Translucent | BlendMode::Additive) && opacity256 == 0 {
-                return;
-            }
-
-            let use_lightmap = cfg.vertex_lighting
-                && !cfg.debug_slivers
-                && !is_sky_tri
-                && !is_unlit
-                && lm_view.is_some()
-                && tri.lm_uv[0][0] >= 0.0;
-            let use_gouraud = if use_lightmap {
-                // Only pay per-pixel Gouraud when dynamic light actually touches this triangle.
-                tri.vlight != [[0, 0, 0]; 3]
-            } else {
-                cfg.vertex_lighting && !cfg.debug_slivers && !is_sky_tri && !is_unlit
-            };
-            let use_specular =
-                cfg.specular_enabled && !cfg.debug_slivers && !is_sky_tri && !is_unlit && n.y > 0.7;
-            let use_flashlight = (use_lightmap || use_gouraud) && flashlight.enabled;
-            let mut pl_mask = if !use_lightmap && use_gouraud && pl_count > 0 {
-                let raw_mask = tri_light_masks
-                    .and_then(|m| m.get(tri_idx).copied())
-                    .unwrap_or(if pl_count == 32 {
-                        u32::MAX
-                    } else {
-                        (1u32 << pl_count) - 1
-                    });
-                let all_bits = if pl_count == 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << pl_count) - 1
-                };
-                raw_mask & all_bits
-            } else {
-                0
-            };
-            if pl_mask != 0 {
-                let tmin = Vec3::new(
-                    tri.p0.x.min(tri.p1.x).min(tri.p2.x),
-                    tri.p0.y.min(tri.p1.y).min(tri.p2.y),
-                    tri.p0.z.min(tri.p1.z).min(tri.p2.z),
-                );
-                let tmax = Vec3::new(
-                    tri.p0.x.max(tri.p1.x).max(tri.p2.x),
-                    tri.p0.y.max(tri.p1.y).max(tri.p2.y),
-                    tri.p0.z.max(tri.p1.z).max(tri.p2.z),
-                );
-                let mut m = pl_mask;
-                let mut filtered = 0u32;
-                while m != 0 {
-                    let bit = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let pl = &point_lights[bit];
-                    let plane_d = n.dot(pl.pos - tri.p0);
-                    if plane_d > 0.0
-                        && plane_d < pl.range
-                        && point_aabb_dist_sq_v(pl.pos, tmin, tmax) < pl.range * pl.range
-                    {
-                        filtered |= 1u32 << bit;
-                    }
-                }
-                pl_mask = filtered;
-            }
-            let nv = if use_specular || use_flashlight || pl_mask != 0 {
-                [n.dot(right), n.dot(up), n.dot(forward)]
-            } else {
-                [0.0; 3]
-            };
-            let (shade256, solid_packed) = if tex_id == SKY_TEX {
-                (256, 0)
-            } else if is_sky_tri || is_unlit {
-                (256, pack_rgb(tri.color[0], tri.color[1], tri.color[2]))
-            } else if use_gouraud || use_lightmap {
-                let solid = if tex_id == NO_TEX {
-                    pack_rgb(tri.color[0], tri.color[1], tri.color[2])
-                } else {
-                    0
-                };
-                (256, solid)
-            } else if tex_id != NO_TEX {
-                let light_norm = (tri.light as f32) / 255.0;
-                let sector_scale = 0.22 + 0.78 * light_norm;
-                let dir_shade = (0.74 + 0.08 * (n.y * 0.5 + 0.5) + 0.18 * ndotl).min(1.0);
-                let s256 = ((sector_scale * dir_shade * 256.0).round() as u32).clamp(0, 256);
-                (s256, 0)
-            } else {
-                // Hemispherical ambient + directional diffuse shading
-                let hemi = 0.40 + 0.12 * (n.y * 0.5 + 0.5);
-                let shade = (hemi + 0.48 * ndotl).min(1.0);
-                let lit = if cfg.debug_slivers {
-                    if tri.is_sliver {
-                        scale_rgb([250, 42, 68], 0.65 + 0.35 * ndotl)
-                    } else {
-                        scale_rgb([112, 128, 146], shade)
-                    }
-                } else {
-                    scale_rgb(tri.color, shade)
-                };
-                (256, pack_rgb(lit[0], lit[1], lit[2]))
-            };
-
-            let style = TriStyle {
-                tex_id,
-                shade256,
-                solid_packed,
-                allow_fog: !is_sky_tri,
-                use_gouraud,
-                use_lightmap,
-                use_specular,
-                use_flashlight,
-                pl_mask,
-                blend,
-                opacity256,
-                nv,
-            };
-
-            for c in &clipped[..count] {
-                if let Some(proj) = project_tri(c.0, c.1, c.2, &pctx, style) {
-                    if tex_id == SKY_TEX {
-                        has_sky = true;
-                    }
-                    if !is_unlit {
-                        any_lit = true;
-                    }
-                    if matches!(blend, BlendMode::Translucent | BlendMode::Additive) {
-                        trans_projected_vec.push(proj);
-                    } else {
-                        projected_vec.push(proj);
-                    }
-                }
-            }
+        let p1 = Phase1Ctx {
+            cam,
+            right,
+            up,
+            forward,
+            cfg,
+            textures,
+            pvs_row,
+            point_lights,
+            tri_light_masks,
+            pctx,
+            time_sec,
+            use_sky_backdrop,
+            active_sky_tex,
+            has_lightmap: lm_view.is_some(),
+            flashlight_enabled: flashlight.enabled,
+            pl_count,
         };
 
-        if bvh.is_some() {
+        let cand_count = if bvh.is_some() {
+            self.visible_indices.len()
+        } else {
+            tris.len()
+        };
+        let workers = self
+            .num_threads
+            .min(self.phase1_scratch.len() + 1)
+            .min(MAX_THREADS);
+        if workers > 1
+            && cand_count >= 512
+            && let Some(pool) = self.pool.as_ref()
+        {
+            let chunk_size = cand_count.div_ceil(workers);
+            let vis_slice = bvh.map(|_| self.visible_indices.as_slice());
+            let projected_main = &mut self.projected;
+            let trans_main = &mut self.trans_projected;
+            let scratch = &mut self.phase1_scratch[..workers - 1];
+            let mut worker_flags = [(false, false); MAX_THREADS];
+            let p1_ref = &p1;
+
+            pool.in_place_scope(|s| {
+                for (w_idx, (flags, (w_proj, w_trans))) in worker_flags[..workers - 1]
+                    .iter_mut()
+                    .zip(scratch.iter_mut())
+                    .enumerate()
+                {
+                    let start = (w_idx + 1) * chunk_size;
+                    let end = (start + chunk_size).min(cand_count);
+                    w_proj.clear();
+                    w_trans.clear();
+                    if start < end {
+                        s.spawn(move |_| {
+                            let mut w_sky = false;
+                            let mut w_lit = false;
+                            if let Some(vis) = vis_slice {
+                                for &idx in &vis[start..end] {
+                                    process_tri_into(
+                                        idx as usize,
+                                        &tris[idx as usize],
+                                        p1_ref,
+                                        w_proj,
+                                        w_trans,
+                                        &mut w_sky,
+                                        &mut w_lit,
+                                    );
+                                }
+                            } else {
+                                for (idx, tri) in tris[start..end].iter().enumerate() {
+                                    process_tri_into(
+                                        start + idx,
+                                        tri,
+                                        p1_ref,
+                                        w_proj,
+                                        w_trans,
+                                        &mut w_sky,
+                                        &mut w_lit,
+                                    );
+                                }
+                            }
+                            *flags = (w_sky, w_lit);
+                        });
+                    }
+                }
+
+                let main_end = chunk_size.min(cand_count);
+                if let Some(vis) = vis_slice {
+                    for &idx in &vis[..main_end] {
+                        process_tri_into(
+                            idx as usize,
+                            &tris[idx as usize],
+                            p1_ref,
+                            projected_main,
+                            trans_main,
+                            &mut has_sky,
+                            &mut any_lit,
+                        );
+                    }
+                } else {
+                    for (idx, tri) in tris[..main_end].iter().enumerate() {
+                        process_tri_into(
+                            idx,
+                            tri,
+                            p1_ref,
+                            projected_main,
+                            trans_main,
+                            &mut has_sky,
+                            &mut any_lit,
+                        );
+                    }
+                }
+            });
+
+            let extra_proj: usize = scratch.iter().map(|(p, _)| p.len()).sum();
+            let extra_trans: usize = scratch.iter().map(|(_, t)| t.len()).sum();
+            projected_main.reserve(extra_proj);
+            trans_main.reserve(extra_trans);
+            for (&(w_sky, w_lit), (w_proj, w_trans)) in
+                worker_flags[..workers - 1].iter().zip(scratch.iter())
+            {
+                has_sky |= w_sky;
+                any_lit |= w_lit;
+                projected_main.extend_from_slice(w_proj);
+                trans_main.extend_from_slice(w_trans);
+            }
+        } else if bvh.is_some() {
             for &idx in &self.visible_indices {
-                process_tri(idx as usize, &tris[idx as usize]);
+                process_tri_into(
+                    idx as usize,
+                    &tris[idx as usize],
+                    &p1,
+                    &mut self.projected,
+                    &mut self.trans_projected,
+                    &mut has_sky,
+                    &mut any_lit,
+                );
             }
         } else {
             for (idx, tri) in tris.iter().enumerate() {
-                process_tri(idx, tri);
+                process_tri_into(
+                    idx,
+                    tri,
+                    &p1,
+                    &mut self.projected,
+                    &mut self.trans_projected,
+                    &mut has_sky,
+                    &mut any_lit,
+                );
             }
         }
 
@@ -1355,7 +1329,7 @@ impl Framebuffer {
         let pending_depth_clear = self.pending_depth_clear;
         self.pending_depth_clear = false;
         let clean_clear = self.clean_clear.take();
-        let drawn = projected_vec.len() + trans_projected_vec.len();
+        let drawn = self.projected.len() + self.trans_projected.len();
         if drawn == 0 {
             if let Some(packed) = pending_clear {
                 self.color.fill(packed);
@@ -1380,17 +1354,21 @@ impl Framebuffer {
         }
 
         // Front-to-back (largest 1/z sum first) so nearer walls reject background overdraw.
-        bin_in_depth_order(
+        bin_in_depth_order::<false>(
             &self.projected,
             |t| !t.sort_iz.to_bits(),
             &mut self.draw_order,
+            &mut self.order_tmp,
+            Some(&mut self.projected_bounds),
             &mut self.strip_bins,
         );
         // Back-to-front (smallest 1/z sum first) for proper alpha/additive compositing.
-        bin_in_depth_order(
+        bin_in_depth_order::<true>(
             &self.trans_projected,
             |t| t.sort_iz.to_bits(),
             &mut self.draw_order,
+            &mut self.order_tmp,
+            None,
             &mut self.strip_trans_bins,
         );
 
@@ -1405,6 +1383,7 @@ impl Framebuffer {
             hiz_enabled: self.hiz_enabled,
             ctx: RasterCtx {
                 projected: &self.projected,
+                projected_bounds: &self.projected_bounds,
                 trans_projected: &self.trans_projected,
                 textures,
                 sky_lut: &self.sky_lut,
@@ -1518,29 +1497,387 @@ impl Framebuffer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Phase1Ctx<'a> {
+    cam: &'a Camera,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    cfg: &'a RenderConfig,
+    textures: &'a [Texture],
+    pvs_row: Option<&'a [u64]>,
+    point_lights: &'a [PointLightSpec],
+    tri_light_masks: Option<&'a [u32]>,
+    pctx: ProjCtx,
+    time_sec: f32,
+    use_sky_backdrop: bool,
+    active_sky_tex: Option<u16>,
+    has_lightmap: bool,
+    flashlight_enabled: bool,
+    pl_count: usize,
+}
+
+fn process_tri_into(
+    tri_idx: usize,
+    tri: &Tri,
+    p1: &Phase1Ctx<'_>,
+    projected_vec: &mut Vec<ProjectedTri>,
+    trans_projected_vec: &mut Vec<ProjectedTri>,
+    has_sky: &mut bool,
+    any_lit: &mut bool,
+) {
+    if let Some(row) = p1.pvs_row
+        && !PvsData::is_tri_visible(row, tri_idx)
+    {
+        return;
+    }
+
+    let raw_n = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0);
+    // World-space backface culling (sign only — avoids sqrt/div on culled & lightmapped tris)
+    if raw_n.dot(p1.cam.pos - tri.p0) <= 0.0 {
+        return;
+    }
+
+    let (du_scroll, dv_scroll) = if tri.mat_flags.contains(MaterialFlags::SCROLL_UV)
+        && !p1.cfg.debug_slivers
+        && tri.tex_id != NO_TEX
+        && tri.tex_id != SKY_TEX
+        && (tri.tex_id as usize) < p1.textures.len()
+    {
+        let t = &p1.textures[tri.tex_id as usize];
+        let [sx, sy] = if tri.scroll_uv == [0, 0] {
+            [8i8, 0i8]
+        } else {
+            tri.scroll_uv
+        };
+        let su = (f32::from(sx) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.width as f32;
+        let sv = (f32::from(sy) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.height as f32;
+        (su, sv)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let has_vlight = tri.vlight != [[0, 0, 0]; 3];
+    let (rgb0, rgb1, rgb2) = if has_vlight {
+        (
+            vlight_to_f32(tri.vlight[0]),
+            vlight_to_f32(tri.vlight[1]),
+            vlight_to_f32(tri.vlight[2]),
+        )
+    } else {
+        ([0.0; 3], [0.0; 3], [0.0; 3])
+    };
+
+    let v0 = ClipVert {
+        pos: p1.cam.world_to_view(tri.p0, p1.right, p1.up, p1.forward),
+        uv: [tri.uv0[0] + du_scroll, tri.uv0[1] + dv_scroll],
+        lm_uv: tri.lm_uv[0],
+        rgb: rgb0,
+    };
+    let v1 = ClipVert {
+        pos: p1.cam.world_to_view(tri.p1, p1.right, p1.up, p1.forward),
+        uv: [tri.uv1[0] + du_scroll, tri.uv1[1] + dv_scroll],
+        lm_uv: tri.lm_uv[1],
+        rgb: rgb1,
+    };
+    let v2 = ClipVert {
+        pos: p1.cam.world_to_view(tri.p2, p1.right, p1.up, p1.forward),
+        uv: [tri.uv2[0] + du_scroll, tri.uv2[1] + dv_scroll],
+        lm_uv: tri.lm_uv[2],
+        rgb: rgb2,
+    };
+
+    let (clipped, count) = clip_near(v0, v1, v2, p1.cam.near);
+    if count == 0 {
+        return;
+    }
+
+    let is_sky_tri = tri.tex_id == SKY_TEX && !p1.cfg.debug_slivers;
+    let tex_id = if is_sky_tri {
+        if p1.use_sky_backdrop || p1.active_sky_tex.is_some() {
+            SKY_TEX
+        } else {
+            NO_TEX
+        }
+    } else if p1.cfg.textures_enabled
+        && !p1.cfg.debug_slivers
+        && tri.tex_id != NO_TEX
+        && (tri.tex_id as usize) < p1.textures.len()
+    {
+        tri.tex_id
+    } else {
+        NO_TEX
+    };
+
+    let blend = if is_sky_tri || p1.cfg.debug_slivers {
+        BlendMode::Opaque
+    } else if tri.mat_flags.contains(MaterialFlags::ADDITIVE) {
+        BlendMode::Additive
+    } else if tri.mat_flags.contains(MaterialFlags::TRANSLUCENT) || tri.opacity < 255 {
+        BlendMode::Translucent
+    } else if tri.mat_flags.contains(MaterialFlags::MASKED)
+        && tex_id != NO_TEX
+        && p1.textures[tex_id as usize].has_alpha
+    {
+        BlendMode::Masked
+    } else {
+        BlendMode::Opaque
+    };
+    let is_unlit = !p1.cfg.debug_slivers
+        && (tri.mat_flags.contains(MaterialFlags::UNLIT) || blend == BlendMode::Additive);
+    let opacity256 = u32::from(tri.opacity) + (u32::from(tri.opacity) >> 7);
+    if matches!(blend, BlendMode::Translucent | BlendMode::Additive) && opacity256 == 0 {
+        return;
+    }
+
+    let use_lightmap = p1.cfg.vertex_lighting
+        && !p1.cfg.debug_slivers
+        && !is_sky_tri
+        && !is_unlit
+        && p1.has_lightmap
+        && tri.lm_uv[0][0] >= 0.0;
+    let use_gouraud = if use_lightmap {
+        // Only pay per-pixel Gouraud when dynamic light actually touches this triangle.
+        has_vlight
+    } else {
+        p1.cfg.vertex_lighting && !p1.cfg.debug_slivers && !is_sky_tri && !is_unlit
+    };
+    let raw_len2 = raw_n.dot(raw_n);
+    let use_specular = p1.cfg.specular_enabled
+        && !p1.cfg.debug_slivers
+        && !is_sky_tri
+        && !is_unlit
+        && raw_n.y > 0.0
+        && raw_n.y * raw_n.y > 0.49 * raw_len2;
+    let use_flashlight = (use_lightmap || use_gouraud) && p1.flashlight_enabled;
+    let mut pl_mask = if !use_lightmap && use_gouraud && p1.pl_count > 0 {
+        let raw_mask = p1
+            .tri_light_masks
+            .and_then(|m| m.get(tri_idx).copied())
+            .unwrap_or(if p1.pl_count == 32 {
+                u32::MAX
+            } else {
+                (1u32 << p1.pl_count) - 1
+            });
+        let all_bits = if p1.pl_count == 32 {
+            u32::MAX
+        } else {
+            (1u32 << p1.pl_count) - 1
+        };
+        raw_mask & all_bits
+    } else {
+        0
+    };
+    let need_flat_shade =
+        tex_id != SKY_TEX && !is_sky_tri && !is_unlit && !use_gouraud && !use_lightmap;
+    let n = if (use_specular || use_flashlight || pl_mask != 0 || need_flat_shade) && raw_len2 > 0.0
+    {
+        raw_n * (1.0 / raw_len2.sqrt())
+    } else {
+        Vec3::ZERO
+    };
+    if pl_mask != 0 {
+        let tmin = Vec3::new(
+            tri.p0.x.min(tri.p1.x).min(tri.p2.x),
+            tri.p0.y.min(tri.p1.y).min(tri.p2.y),
+            tri.p0.z.min(tri.p1.z).min(tri.p2.z),
+        );
+        let tmax = Vec3::new(
+            tri.p0.x.max(tri.p1.x).max(tri.p2.x),
+            tri.p0.y.max(tri.p1.y).max(tri.p2.y),
+            tri.p0.z.max(tri.p1.z).max(tri.p2.z),
+        );
+        let mut m = pl_mask;
+        let mut filtered = 0u32;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let pl = &p1.point_lights[bit];
+            let plane_d = n.dot(pl.pos - tri.p0);
+            if plane_d > 0.0
+                && plane_d < pl.range
+                && point_aabb_dist_sq_v(pl.pos, tmin, tmax) < pl.range * pl.range
+            {
+                filtered |= 1u32 << bit;
+            }
+        }
+        pl_mask = filtered;
+    }
+    let nv = if use_specular || use_flashlight || pl_mask != 0 {
+        [n.dot(p1.right), n.dot(p1.up), n.dot(p1.forward)]
+    } else {
+        [0.0; 3]
+    };
+    let (shade256, solid_packed) = if tex_id == SKY_TEX {
+        (256, 0)
+    } else if is_sky_tri || is_unlit {
+        (256, pack_rgb(tri.color[0], tri.color[1], tri.color[2]))
+    } else if use_gouraud || use_lightmap {
+        let solid = if tex_id == NO_TEX {
+            pack_rgb(tri.color[0], tri.color[1], tri.color[2])
+        } else {
+            0
+        };
+        (256, solid)
+    } else if tex_id != NO_TEX {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        let light_norm = (tri.light as f32) / 255.0;
+        let sector_scale = 0.22 + 0.78 * light_norm;
+        let dir_shade = (0.74 + 0.08 * (n.y * 0.5 + 0.5) + 0.18 * ndotl).min(1.0);
+        let s256 = ((sector_scale * dir_shade * 256.0).round() as u32).clamp(0, 256);
+        (s256, 0)
+    } else {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        // Hemispherical ambient + directional diffuse shading
+        let hemi = 0.40 + 0.12 * (n.y * 0.5 + 0.5);
+        let shade = (hemi + 0.48 * ndotl).min(1.0);
+        let lit = if p1.cfg.debug_slivers {
+            if tri.is_sliver {
+                scale_rgb([250, 42, 68], 0.65 + 0.35 * ndotl)
+            } else {
+                scale_rgb([112, 128, 146], shade)
+            }
+        } else {
+            scale_rgb(tri.color, shade)
+        };
+        (256, pack_rgb(lit[0], lit[1], lit[2]))
+    };
+
+    let style = TriStyle {
+        tex_id,
+        shade256,
+        solid_packed,
+        allow_fog: !is_sky_tri,
+        use_gouraud,
+        use_lightmap,
+        use_specular,
+        use_flashlight,
+        pl_mask,
+        blend,
+        opacity256,
+        nv,
+    };
+
+    for c in &clipped[..count] {
+        if let Some(proj) = project_tri(c.0, c.1, c.2, &p1.pctx, style) {
+            if tex_id == SKY_TEX {
+                *has_sky = true;
+            }
+            if !is_unlit {
+                *any_lit = true;
+            }
+            if matches!(blend, BlendMode::Translucent | BlendMode::Additive) {
+                trans_projected_vec.push(proj);
+            } else {
+                projected_vec.push(proj);
+            }
+        }
+    }
+}
+
 /// Fills the strip bins with triangle indices sorted by `key`. `sort_iz` is a sum of positive
 /// reciprocals, so its raw bits order the same way as its value.
-fn bin_in_depth_order(
+fn bin_in_depth_order<const EXACT_SORT: bool>(
     tris: &[ProjectedTri],
     key: impl Fn(&ProjectedTri) -> u32,
     order: &mut Vec<u64>,
+    order_tmp: &mut Vec<u64>,
+    mut bounds_out: Option<&mut Vec<TriBounds>>,
     bins: &mut [Vec<u32>],
 ) {
     order.clear();
-    order.extend(
-        tris.iter()
-            .enumerate()
-            .map(|(i, t)| (u64::from(key(t)) << 32) | i as u64),
-    );
-    order.sort_unstable();
-    for bin in bins.iter_mut() {
-        bin.clear();
+    if let Some(b) = bounds_out.as_deref_mut() {
+        b.clear();
+        b.reserve(tris.len());
     }
-    for &entry in order.iter() {
-        let idx = entry as u32;
-        let tri = &tris[idx as usize];
-        for bin in &mut bins[tri.min_y / STRIP_ROWS..=tri.max_y / STRIP_ROWS] {
-            bin.push(idx);
+
+    let use_radix = !EXACT_SORT && tris.len() >= 512 && bins.len() <= 256;
+    if use_radix {
+        for (i, t) in tris.iter().enumerate() {
+            let b0 = (t.min_y / STRIP_ROWS) as u64;
+            let b1 = (t.max_y / STRIP_ROWS) as u64;
+            let top16 = u64::from(key(t) >> 16);
+            order.push((top16 << 48) | (b0 << 40) | (b1 << 32) | i as u64);
+            if let Some(b) = bounds_out.as_deref_mut() {
+                b.push(TriBounds {
+                    min_x: t.min_x as u16,
+                    max_x: t.max_x as u16,
+                    min_y: t.min_y as u16,
+                    max_y: t.max_y as u16,
+                    max_iz: t.max_iz,
+                });
+            }
+        }
+
+        order_tmp.resize(order.len(), 0);
+        // 2-pass 8-bit radix sort on top 16 bits of depth key (exponent + 8 mantissa bits).
+        let mut counts = [0u32; 256];
+        for &e in order.iter() {
+            counts[((e >> 48) & 0xFF) as usize] += 1;
+        }
+        let mut offsets = [0usize; 256];
+        let mut sum = 0usize;
+        for i in 0..256 {
+            offsets[i] = sum;
+            sum += counts[i] as usize;
+        }
+        for &e in order.iter() {
+            let b = ((e >> 48) & 0xFF) as usize;
+            let dst = offsets[b];
+            order_tmp[dst] = e;
+            offsets[b] = dst + 1;
+        }
+
+        counts.fill(0);
+        for &e in order_tmp.iter() {
+            counts[(e >> 56) as usize] += 1;
+        }
+        sum = 0;
+        for i in 0..256 {
+            offsets[i] = sum;
+            sum += counts[i] as usize;
+        }
+        for &e in order_tmp.iter() {
+            let b = (e >> 56) as usize;
+            let dst = offsets[b];
+            order[dst] = e;
+            offsets[b] = dst + 1;
+        }
+
+        for bin in bins.iter_mut() {
+            bin.clear();
+        }
+        for &entry in order.iter() {
+            let idx = entry as u32;
+            let b0 = ((entry >> 40) & 0xFF) as usize;
+            let b1 = ((entry >> 32) & 0xFF) as usize;
+            for bin in &mut bins[b0..=b1] {
+                bin.push(idx);
+            }
+        }
+    } else {
+        for (i, t) in tris.iter().enumerate() {
+            order.push((u64::from(key(t)) << 32) | i as u64);
+            if let Some(b) = bounds_out.as_deref_mut() {
+                b.push(TriBounds {
+                    min_x: t.min_x as u16,
+                    max_x: t.max_x as u16,
+                    min_y: t.min_y as u16,
+                    max_y: t.max_y as u16,
+                    max_iz: t.max_iz,
+                });
+            }
+        }
+        order.sort_unstable();
+        for bin in bins.iter_mut() {
+            bin.clear();
+        }
+        for &entry in order.iter() {
+            let idx = entry as u32;
+            let tri = &tris[idx as usize];
+            for bin in &mut bins[tri.min_y / STRIP_ROWS..=tri.max_y / STRIP_ROWS] {
+                bin.push(idx);
+            }
         }
     }
 }
@@ -1564,7 +1901,7 @@ fn project_tri(
     let sy2 = ctx.cy - v2.pos.y * iz2 * ctx.focal;
 
     let area = edge(sx0, sy0, sx1, sy1, sx2, sy2);
-    if area <= 0.0 {
+    if !(area > 0.0) {
         return None;
     }
 
@@ -1573,18 +1910,14 @@ fn project_tri(
     let min_yf = sy0.min(sy1).min(sy2);
     let max_yf = sy0.max(sy1).max(sy2);
 
-    if max_xf < 0.0 || min_xf >= ctx.wf || max_yf < 0.0 || min_yf >= ctx.hf {
+    if max_xf < 0.5 || min_xf > ctx.wf - 0.5 || max_yf < 0.5 || min_yf > ctx.hf - 0.5 {
         return None;
     }
 
-    let min_x = min_xf.max(0.0) as usize;
-    let max_xf_c = max_xf.min((ctx.width - 1) as f32);
-    let max_x_i = max_xf_c as usize;
-    let max_x = (max_x_i + ((max_xf_c > max_x_i as f32) as usize)).min(ctx.width - 1);
-    let min_y = min_yf.max(0.0) as usize;
-    let max_yf_c = max_yf.min((ctx.height - 1) as f32);
-    let max_y_i = max_yf_c as usize;
-    let max_y = (max_y_i + ((max_yf_c > max_y_i as f32) as usize)).min(ctx.height - 1);
+    let min_x = (min_xf - 0.5).ceil().max(0.0) as usize;
+    let max_x = ((max_xf - 0.5).floor() as usize).min(ctx.width - 1);
+    let min_y = (min_yf - 0.5).ceil().max(0.0) as usize;
+    let max_y = ((max_yf - 0.5).floor() as usize).min(ctx.height - 1);
     if min_x > max_x || min_y > max_y {
         return None;
     }
@@ -1675,6 +2008,25 @@ fn project_tri(
 
     // Slight safety slack guards against f32 interpolation rounding on grazing triangles.
     let max_iz = iz0.max(iz1).max(iz2) * (1.0 + 1e-4) + 1e-6;
+    let use_flashlight = if style.use_flashlight && max_iz > ctx.fl_inv_range {
+        let rx0 = (min_xf - ctx.cx) * ctx.inv_focal;
+        let rx1 = (max_xf - ctx.cx) * ctx.inv_focal;
+        let ry0 = (ctx.cy - max_yf) * ctx.inv_focal;
+        let ry1 = (ctx.cy - min_yf) * ctx.inv_focal;
+        let near_x = 0.0_f32.clamp(rx0, rx1);
+        let near_y = 0.0_f32.clamp(ry0, ry1);
+        let r_perp2_min = near_x * near_x + near_y * near_y;
+        let in_range = (r_perp2_min + 1.0) < ctx.fl_range_sq * max_iz * max_iz;
+        let in_cone = if !ctx.fl_has_cone {
+            true
+        } else {
+            let k = 1.0 + 1.5 * max_iz;
+            (1.0 - ctx.fl_cos_outer_sq) * (k * k) > ctx.fl_cos_outer_sq * r_perp2_min
+        };
+        in_range && in_cone
+    } else {
+        false
+    };
     Some(ProjectedTri {
         min_x,
         max_x,
@@ -1683,13 +2035,10 @@ fn project_tri(
         e0_base,
         e1_base,
         e2_base,
-        dx0,
         dy0,
         inv_dx0,
-        dx1,
         dy1,
         inv_dx1,
-        dx2,
         dy2,
         inv_dx2,
         iz_base,
@@ -1726,7 +2075,7 @@ fn project_tri(
         use_gouraud: style.use_gouraud,
         use_lightmap: style.use_lightmap,
         use_specular: style.use_specular,
-        use_flashlight: style.use_flashlight && max_iz > ctx.fl_inv_range,
+        use_flashlight,
         pl_mask: style.pl_mask,
         blend: style.blend,
         opacity256: style.opacity256,
@@ -1841,17 +2190,17 @@ fn scanline_x_range(
     let mut t_min = 0.0_f32;
     let mut t_max = (tri.max_x - tri.min_x) as f32;
 
-    for (e, dx, inv_dx) in [
-        (e0_row, tri.dx0, tri.inv_dx0),
-        (e1_row, tri.dx1, tri.inv_dx1),
-        (e2_row, tri.dx2, tri.inv_dx2),
+    for (e, inv_dx) in [
+        (e0_row, tri.inv_dx0),
+        (e1_row, tri.inv_dx1),
+        (e2_row, tri.inv_dx2),
     ] {
-        if dx > 0.0 && inv_dx != 0.0 {
+        if inv_dx > 0.0 {
             let t = -e * inv_dx;
             if t > t_min {
                 t_min = t;
             }
-        } else if dx < 0.0 && inv_dx != 0.0 {
+        } else if inv_dx < 0.0 {
             let t = -e * inv_dx;
             if t < t_max {
                 t_max = t;
@@ -1883,24 +2232,29 @@ fn rasterize_band<const USE_HIZ: bool>(
     let band_y1 = band_y0 + band_rows - 1;
 
     for &tri_idx in tri_indices {
-        let tri = &ctx.projected[tri_idx as usize];
-        let y0 = tri.min_y.max(band_y0);
-        let y1 = tri.max_y.min(band_y1);
-
-        if USE_HIZ
-            && band.hiz.is_occluded(
+        let ti = tri_idx as usize;
+        let (y0, y1) = if USE_HIZ {
+            let b = ctx.projected_bounds[ti];
+            let y0 = (b.min_y as usize).max(band_y0);
+            let y1 = (b.max_y as usize).min(band_y1);
+            if band.hiz.is_occluded(
                 band.inv_z,
                 band.width,
                 band_rows,
-                tri.min_x,
-                tri.max_x,
+                b.min_x as usize,
+                b.max_x as usize,
                 y0 - band_y0,
                 y1 - band_y0,
-                tri.max_iz,
-            )
-        {
-            continue;
-        }
+                b.max_iz,
+            ) {
+                continue;
+            }
+            (y0, y1)
+        } else {
+            let tri = &ctx.projected[ti];
+            (tri.min_y.max(band_y0), tri.max_y.min(band_y1))
+        };
+        let tri = &ctx.projected[ti];
 
         if tri.tex_id == SKY_TEX {
             if let Some(backdrop) = ctx.sky_backdrop {
@@ -2925,6 +3279,8 @@ fn scan_textured<
     let shade256 = tri.shade256;
     let has_dyn_span = tri.use_flashlight || tri.pl_mask != 0;
     let use_span_fl = LIGHTMAP || has_dyn_span;
+    let per_px_gouraud = GOURAUD && !LIGHTMAP;
+    let fold_gouraud = GOURAUD && LIGHTMAP;
     let tw = tex.width;
     let tw_i32 = tex.width as i32;
     let th_i32 = tex.height as i32;
@@ -2935,23 +3291,136 @@ fn scan_textured<
         let e1_row = tri.e1_base + tri.dy1 * dy;
         let e2_row = tri.e2_base + tri.dy2 * dy;
         if let Some((x_start, x_end)) = scanline_x_range(tri, e0_row, e1_row, e2_row) {
-            let mut light_step = if GOURAUD {
+            let local_row = (y - band.y0) * band.width;
+            let off = (x_start - tri.min_x) as f32;
+            let mut iz = tri.iz_base + tri.diz_dy * dy + tri.diz_dx * off;
+
+            if x_start == x_end {
+                let px_idx = local_row + x_start;
+                if iz > band.inv_z[px_idx] {
+                    band.inv_z[px_idx] = iz;
+                    if FOG && iz <= fog.iz_far {
+                        band.color[px_idx] = fog.packed;
+                    } else {
+                        let z0 = 1.0 / iz.max(1e-7);
+                        let u0 = (tri.uz_base + tri.duz_dy * dy + tri.duz_dx * off) * z0;
+                        let v0 = (tri.vz_base + tri.dvz_dy * dy + tri.dvz_dx * off) * z0;
+                        let texel = if POW2 {
+                            let du_dy = (tri.duz_dy - u0 * tri.diz_dy) * z0;
+                            let dv_dy = (tri.dvz_dy - v0 * tri.diz_dy) * z0;
+                            let rho2 = du_dy * du_dy + dv_dy * dv_dy;
+                            let (pixels, w_mask, h_mask, w_shift, actual_mip) =
+                                tex.pow2_mip(mip_from_rho2(rho2));
+                            let px_mask = pixels.len().wrapping_sub(1);
+                            assert!(pixels.len().is_power_of_two());
+                            let uv_shift = 16 + actual_mip;
+                            let tx = ((fast_floor_i64(u0 * 65536.0) >> uv_shift) as usize) & w_mask;
+                            let ty = ((fast_floor_i64(v0 * 65536.0) >> uv_shift) as usize) & h_mask;
+                            pixels[((ty << w_shift) | tx) & px_mask]
+                        } else {
+                            let tx = ((fast_floor_i64(u0 * 65536.0) >> 16) as i32)
+                                .rem_euclid(tw_i32) as usize;
+                            let ty = ((fast_floor_i64(v0 * 65536.0) >> 16) as i32)
+                                .rem_euclid(th_i32) as usize;
+                            tex.pixels[ty * tw + tx]
+                        };
+                        let py = y as f32 + 0.5;
+                        let lit = if use_span_fl || GOURAUD {
+                            let mut base = if LIGHTMAP {
+                                let lmuz = tri.lmuz_base + tri.dlmuz_dy * dy + tri.dlmuz_dx * off;
+                                let lmvz = tri.lmvz_base + tri.dlmvz_dy * dy + tri.dlmvz_dx * off;
+                                sample_lightmap_bilinear(
+                                    lm.unwrap(),
+                                    fast_floor_nonneg_i64(lmuz * z0 * 65536.0),
+                                    fast_floor_nonneg_i64(lmvz * z0 * 65536.0),
+                                )
+                            } else {
+                                (0, 0, 0)
+                            };
+                            if GOURAUD {
+                                let gr = (((tri.r_base + tri.dr_dy * dy + tri.dr_dx * off)
+                                    .clamp(0.0, 256.0)
+                                    * 65536.0) as i32
+                                    >> 16) as u32;
+                                let gg = (((tri.g_base + tri.dg_dy * dy + tri.dg_dx * off)
+                                    .clamp(0.0, 256.0)
+                                    * 65536.0) as i32
+                                    >> 16) as u32;
+                                let gb = (((tri.b_base + tri.db_dy * dy + tri.db_dx * off)
+                                    .clamp(0.0, 256.0)
+                                    * 65536.0) as i32
+                                    >> 16) as u32;
+                                base = add_rgb256(base, (gr, gg, gb));
+                            }
+                            let (fr, fg, fb) = if has_dyn_span {
+                                add_rgb256(
+                                    base,
+                                    eval_span_dynamic_lights(
+                                        x_start as f32 + 0.5,
+                                        py,
+                                        z0,
+                                        tri.nv,
+                                        tri.use_flashlight,
+                                        tri.pl_mask,
+                                        fl,
+                                        pls,
+                                    ),
+                                )
+                            } else {
+                                base
+                            };
+                            let m = modulate_xrgb8888(texel, fr, fg, fb);
+                            if SPEC {
+                                let s256 =
+                                    ((eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+                                        * 65536.0) as i32
+                                        >> 16)
+                                        .clamp(0, 256) as u32;
+                                add_specular_packed(m, s256, fr, fg, fb)
+                            } else {
+                                m
+                            }
+                        } else {
+                            let m = scale_packed(texel, shade256);
+                            if SPEC {
+                                let s256 =
+                                    ((eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
+                                        * 65536.0) as i32
+                                        >> 16)
+                                        .clamp(0, 256) as u32;
+                                add_specular_packed(m, s256, shade256, shade256, shade256)
+                            } else {
+                                m
+                            }
+                        };
+                        band.color[px_idx] = if FOG && iz < fog.iz_near {
+                            let t256 = ((fog.iz_near - iz) * fog.inv_iz_span) as u32;
+                            lerp_packed(lit, fog.packed, t256.min(256))
+                        } else {
+                            lit
+                        };
+                    }
+                    band.hiz.mark_row_dirty(y - band.y0, x_start, x_start);
+                }
+                continue;
+            }
+
+            let mut light_step = if per_px_gouraud {
                 make_scanline_light_stepper(tri, dy, x_start, x_end)
             } else {
                 LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
             };
-            let iz_row = tri.iz_base + tri.diz_dy * dy;
-            let uz_row = tri.uz_base + tri.duz_dy * dy;
-            let vz_row = tri.vz_base + tri.dvz_dy * dy;
-            let local_row = (y - band.y0) * band.width;
-            let off = (x_start - tri.min_x) as f32;
-            let mut iz = iz_row + tri.diz_dx * off;
-            let mut uz = uz_row + tri.duz_dx * off;
-            let mut vz = vz_row + tri.dvz_dx * off;
-
-            let z0 = 1.0 / iz.max(1e-7);
-            let mut u0 = uz * z0;
-            let mut v0 = vz * z0;
+            let (r_row, g_row, b_row) = if fold_gouraud {
+                (
+                    tri.r_base + tri.dr_dy * dy,
+                    tri.g_base + tri.dg_dy * dy,
+                    tri.b_base + tri.db_dy * dy,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let mut uz = tri.uz_base + tri.duz_dy * dy + tri.duz_dx * off;
+            let mut vz = tri.vz_base + tri.dvz_dy * dy + tri.dvz_dx * off;
             let mut lmuz = if LIGHTMAP {
                 tri.lmuz_base + tri.dlmuz_dy * dy + tri.dlmuz_dx * off
             } else {
@@ -2963,41 +3432,13 @@ fn scan_textured<
                 0.0
             };
             let py = y as f32 + 0.5;
-            let mut lm_rgb0 = if use_span_fl {
-                let base = if LIGHTMAP {
-                    sample_lightmap_bilinear(
-                        lm.unwrap(),
-                        fast_floor_i64(lmuz * z0 * 65536.0),
-                        fast_floor_i64(lmvz * z0 * 65536.0),
-                    )
-                } else {
-                    (0, 0, 0)
-                };
-                if has_dyn_span {
-                    add_rgb256(
-                        base,
-                        eval_span_dynamic_lights(
-                            x_start as f32 + 0.5,
-                            py,
-                            z0,
-                            tri.nv,
-                            tri.use_flashlight,
-                            tri.pl_mask,
-                            fl,
-                            pls,
-                        ),
-                    )
-                } else {
-                    base
-                }
-            } else {
-                (0, 0, 0)
-            };
-            let mut spec0 = if SPEC {
-                eval_blinn_phong(x_start as f32 + 0.5, py, tri.nv, spec)
-            } else {
-                0.0
-            };
+
+            let mut z0 = 0.0f32;
+            let mut u0 = 0.0f32;
+            let mut v0 = 0.0f32;
+            let mut lm_rgb0 = (0u32, 0u32, 0u32);
+            let mut spec0 = 0.0f32;
+            let mut start_valid = false;
 
             let mut x = x_start;
             let total_end = x_end + 1;
@@ -3006,6 +3447,77 @@ fn scan_textured<
                 let remaining = total_end - x;
                 let chunk = remaining.min(SPAN_SIZE);
                 let end_x = x + chunk;
+
+                let iz_last = iz + tri.diz_dx * ((chunk - 1) as f32);
+                let span_max_iz = iz.max(iz_last) * (1.0 + 1e-4) + 1e-6;
+                if band.inv_z[local_row + x..local_row + end_x]
+                    .iter()
+                    .all(|&zb| span_max_iz <= zb)
+                {
+                    if per_px_gouraud {
+                        light_step.advance(chunk as i32);
+                    }
+                    if remaining > SPAN_SIZE {
+                        let step_n = SPAN_SIZE as f32;
+                        iz += tri.diz_dx * step_n;
+                        uz += tri.duz_dx * step_n;
+                        vz += tri.dvz_dx * step_n;
+                        if LIGHTMAP {
+                            lmuz += tri.dlmuz_dx * step_n;
+                            lmvz += tri.dlmvz_dx * step_n;
+                        }
+                        start_valid = false;
+                    }
+                    x = end_x;
+                    continue;
+                }
+
+                if !start_valid {
+                    z0 = 1.0 / iz.max(1e-7);
+                    u0 = uz * z0;
+                    v0 = vz * z0;
+                    if use_span_fl {
+                        let mut base = if LIGHTMAP {
+                            sample_lightmap_bilinear(
+                                lm.unwrap(),
+                                fast_floor_nonneg_i64(lmuz * z0 * 65536.0),
+                                fast_floor_nonneg_i64(lmvz * z0 * 65536.0),
+                            )
+                        } else {
+                            (0, 0, 0)
+                        };
+                        if fold_gouraud {
+                            let off_x = (x - tri.min_x) as f32;
+                            let gi = (
+                                (r_row + tri.dr_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (g_row + tri.dg_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (b_row + tri.db_dx * off_x).clamp(0.0, 256.0) as u32,
+                            );
+                            base = add_rgb256(base, gi);
+                        }
+                        lm_rgb0 = if has_dyn_span {
+                            add_rgb256(
+                                base,
+                                eval_span_dynamic_lights(
+                                    x as f32 + 0.5,
+                                    py,
+                                    z0,
+                                    tri.nv,
+                                    tri.use_flashlight,
+                                    tri.pl_mask,
+                                    fl,
+                                    pls,
+                                ),
+                            )
+                        } else {
+                            base
+                        };
+                    }
+                    if SPEC {
+                        spec0 = eval_blinn_phong(x as f32 + 0.5, py, tri.nv, spec);
+                    }
+                    start_valid = true;
+                }
 
                 let (du, dv, z1_span, next_state) = if remaining > SPAN_SIZE {
                     let iz_n = iz + tri.diz_dx * (SPAN_SIZE as f32);
@@ -3018,7 +3530,7 @@ fn scan_textured<
                         (u1 - u0) * INV_SPAN_SIZE,
                         (v1 - v0) * INV_SPAN_SIZE,
                         z1,
-                        Some((iz_n, uz_n, vz_n, u1, v1)),
+                        Some((iz_n, uz_n, vz_n, z1, u1, v1)),
                     )
                 } else if chunk > 1 {
                     let steps = (chunk - 1) as f32;
@@ -3028,7 +3540,7 @@ fn scan_textured<
                     let z1 = 1.0 / iz_e.max(1e-7);
                     let u1 = uz_e * z1;
                     let v1 = vz_e * z1;
-                    let inv_s = 1.0 / steps;
+                    let inv_s = INV_STEPS[chunk - 1];
                     ((u1 - u0) * inv_s, (v1 - v0) * inv_s, z1, None)
                 } else {
                     (0.0, 0.0, z0, None)
@@ -3037,18 +3549,27 @@ fn scan_textured<
                 let mut next_lm = None;
                 let mut lm_step = if use_span_fl {
                     let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
-                        let (lmuz_n, lmvz_n, base1) = if LIGHTMAP {
+                        let (lmuz_n, lmvz_n, mut base1) = if LIGHTMAP {
                             let ln = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
                             let vn = lmvz + tri.dlmvz_dx * (SPAN_SIZE as f32);
                             let b1 = sample_lightmap_bilinear(
                                 lm.unwrap(),
-                                fast_floor_i64(ln * z1_span * 65536.0),
-                                fast_floor_i64(vn * z1_span * 65536.0),
+                                fast_floor_nonneg_i64(ln * z1_span * 65536.0),
+                                fast_floor_nonneg_i64(vn * z1_span * 65536.0),
                             );
                             (ln, vn, b1)
                         } else {
                             (0.0, 0.0, (0, 0, 0))
                         };
+                        if fold_gouraud {
+                            let off_x = (end_x - tri.min_x) as f32;
+                            let gi = (
+                                (r_row + tri.dr_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (g_row + tri.dg_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (b_row + tri.db_dx * off_x).clamp(0.0, 256.0) as u32,
+                            );
+                            base1 = add_rgb256(base1, gi);
+                        }
                         let rgb1 = if has_dyn_span {
                             add_rgb256(
                                 base1,
@@ -3067,20 +3588,29 @@ fn scan_textured<
                             base1
                         };
                         next_lm = Some((lmuz_n, lmvz_n, rgb1));
-                        (rgb1, SPAN_SIZE as i32)
+                        (rgb1, SPAN_SIZE)
                     } else if chunk > 1 {
-                        let base1 = if LIGHTMAP {
+                        let mut base1 = if LIGHTMAP {
                             let steps = (chunk - 1) as f32;
                             let lmu1 = (lmuz + tri.dlmuz_dx * steps) * z1_span;
                             let lmv1 = (lmvz + tri.dlmvz_dx * steps) * z1_span;
                             sample_lightmap_bilinear(
                                 lm.unwrap(),
-                                fast_floor_i64(lmu1 * 65536.0),
-                                fast_floor_i64(lmv1 * 65536.0),
+                                fast_floor_nonneg_i64(lmu1 * 65536.0),
+                                fast_floor_nonneg_i64(lmv1 * 65536.0),
                             )
                         } else {
                             (0, 0, 0)
                         };
+                        if fold_gouraud {
+                            let off_x = (end_x - 1 - tri.min_x) as f32;
+                            let gi = (
+                                (r_row + tri.dr_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (g_row + tri.dg_dx * off_x).clamp(0.0, 256.0) as u32,
+                                (b_row + tri.db_dx * off_x).clamp(0.0, 256.0) as u32,
+                            );
+                            base1 = add_rgb256(base1, gi);
+                        }
                         let rgb1 = if has_dyn_span {
                             add_rgb256(
                                 base1,
@@ -3098,23 +3628,11 @@ fn scan_textured<
                         } else {
                             base1
                         };
-                        (rgb1, (chunk - 1) as i32)
+                        (rgb1, chunk - 1)
                     } else {
                         (lm_rgb0, 0)
                     };
-                    LightStepper16::new(
-                        RgbLightFp16 {
-                            r: (lm_rgb0.0 as i32) << 16,
-                            g: (lm_rgb0.1 as i32) << 16,
-                            b: (lm_rgb0.2 as i32) << 16,
-                        },
-                        RgbLightFp16 {
-                            r: (lm_rgb1.0 as i32) << 16,
-                            g: (lm_rgb1.1 as i32) << 16,
-                            b: (lm_rgb1.2 as i32) << 16,
-                        },
-                        span_steps,
-                    )
+                    LightStepper16::new_span_rgb256(lm_rgb0, lm_rgb1, span_steps)
                 } else {
                     LightStepper16::new(RgbLightFp16::FULL, RgbLightFp16::FULL, 0)
                 };
@@ -3125,7 +3643,7 @@ fn scan_textured<
                         ((s1 - spec0) * INV_SPAN_SIZE, Some(s1))
                     } else if chunk > 1 {
                         let s1 = eval_blinn_phong((end_x - 1) as f32 + 0.5, py, tri.nv, spec);
-                        ((s1 - spec0) / ((chunk - 1) as f32), None)
+                        ((s1 - spec0) * INV_STEPS[chunk - 1], None)
                     } else {
                         (0.0, None)
                     };
@@ -3159,7 +3677,7 @@ fn scan_textured<
                 let mut cur_iz = iz;
 
                 for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
-                    let (lr, lg, lb) = if GOURAUD {
+                    let (lr, lg, lb) = if per_px_gouraud {
                         light_step.next_rgb()
                     } else {
                         (0, 0, 0)
@@ -3184,10 +3702,14 @@ fn scan_textured<
                                 let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
                                 pixels[ty * tw + tx]
                             };
-                            let lit = if use_span_fl || GOURAUD {
+                            let lit = if use_span_fl || per_px_gouraud {
                                 let (fr, fg, fb) = if use_span_fl {
-                                    if GOURAUD {
-                                        ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
+                                    if per_px_gouraud {
+                                        (
+                                            (mr + lr).min(256),
+                                            (mg + lg).min(256),
+                                            (mb + lb).min(256),
+                                        )
                                     } else {
                                         (mr, mg, mb)
                                     }
@@ -3226,10 +3748,11 @@ fn scan_textured<
                     }
                 }
 
-                if let Some((iz_n, uz_n, vz_n, u1, v1)) = next_state {
+                if let Some((iz_n, uz_n, vz_n, z1, u1, v1)) = next_state {
                     iz = iz_n;
                     uz = uz_n;
                     vz = vz_n;
+                    z0 = z1;
                     u0 = u1;
                     v0 = v1;
                 }
@@ -4112,10 +4635,8 @@ fn eval_flashlight_linear(
         return (0.0, 0.0, 0.0);
     }
 
-    let cdx = rx * z;
-    let cdy = ry * z;
     let cdz = z + 1.5;
-    let cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
+    let cd2 = d2 + 3.0 * z + 2.25;
     if fl.cos_outer > 0.0 && cdz * cdz <= fl.cos_outer_sq * cd2 {
         return (0.0, 0.0, 0.0);
     }
@@ -4238,6 +4759,11 @@ fn eval_span_dynamic_lights(
 fn fast_floor_i64(x: f32) -> i64 {
     let i = x as i64;
     i - ((x < i as f32) as i64)
+}
+
+#[inline(always)]
+fn fast_floor_nonneg_i64(x: f32) -> i64 {
+    x.max(0.0) as i64
 }
 
 #[inline(always)]

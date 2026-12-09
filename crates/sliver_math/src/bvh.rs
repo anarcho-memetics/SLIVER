@@ -198,18 +198,18 @@ impl Bvh {
         }
     }
 
-    /// Returns `true` if any primitive blocks the ray on `(t_min, t_max)`.
-    /// Visits the closer child first to terminate occlusion queries early.
-    pub fn any_hit<F>(
+    /// Returns `true` if `test_leaf(start, end)` returns `true` for any leaf hit on `(t_min, t_max)`.
+    /// Lets callers storing primitives in `prim_indices()` order scan leaves sequentially in L1.
+    pub fn any_hit_leaf<F>(
         &self,
         origin: Vec3,
         dir: Vec3,
         t_min: f32,
         t_max: f32,
-        mut test_prim: F,
+        mut test_leaf: F,
     ) -> bool
     where
-        F: FnMut(u32) -> bool,
+        F: FnMut(usize, usize) -> bool,
     {
         if self.nodes.is_empty() || t_max <= t_min {
             return false;
@@ -234,10 +234,8 @@ impl Bvh {
             if node.is_leaf() {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
-                for &prim_idx in &self.prim_indices[start..end] {
-                    if test_prim(prim_idx) {
-                        return true;
-                    }
+                if test_leaf(start, end) {
+                    return true;
                 }
             } else {
                 let left = idx + 1;
@@ -275,18 +273,41 @@ impl Bvh {
         false
     }
 
-    /// Finds the closest hit along the ray on `(t_min, t_max)`.
-    /// `test_prim(prim_idx, t_limit)` should return `Some((t, payload))` only when `t < t_limit`.
-    pub fn closest_hit<T, F>(
+    /// Returns `true` if any primitive blocks the ray on `(t_min, t_max)`.
+    /// Visits the closer child first to terminate occlusion queries early.
+    pub fn any_hit<F>(
         &self,
         origin: Vec3,
         dir: Vec3,
         t_min: f32,
         t_max: f32,
         mut test_prim: F,
-    ) -> Option<(u32, f32, T)>
+    ) -> bool
     where
-        F: FnMut(u32, f32) -> Option<(f32, T)>,
+        F: FnMut(u32) -> bool,
+    {
+        self.any_hit_leaf(origin, dir, t_min, t_max, |start, end| {
+            for &prim_idx in &self.prim_indices[start..end] {
+                if test_prim(prim_idx) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Finds the closest hit on `(t_min, t_max)` passing leaf slice bounds `(start, end, best_t)`.
+    /// `test_leaf` should return `Some((slot, t, payload))` with `t > t_min && t < best_t`.
+    pub fn closest_hit_leaf<T, F>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mut test_leaf: F,
+    ) -> Option<(usize, f32, T)>
+    where
+        F: FnMut(usize, usize, f32) -> Option<(usize, f32, T)>,
     {
         if self.nodes.is_empty() || t_max <= t_min {
             return None;
@@ -301,7 +322,7 @@ impl Bvh {
         let mut sp = 1usize;
 
         let mut best_t = t_max;
-        let mut best: Option<(u32, f32, T)> = None;
+        let mut best: Option<(usize, f32, T)> = None;
 
         while sp > 0 {
             sp -= 1;
@@ -314,12 +335,10 @@ impl Bvh {
             if node.is_leaf() {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
-                for &prim_idx in &self.prim_indices[start..end] {
-                    if let Some((t, payload)) = test_prim(prim_idx, best_t) {
-                        if t > t_min && t < best_t {
-                            best_t = t;
-                            best = Some((prim_idx, t, payload));
-                        }
+                if let Some((slot, t, payload)) = test_leaf(start, end, best_t) {
+                    if t > t_min && t < best_t {
+                        best_t = t;
+                        best = Some((slot, t, payload));
                     }
                 }
             } else {
@@ -356,6 +375,34 @@ impl Bvh {
             }
         }
         best
+    }
+
+    /// Finds the closest hit along the ray on `(t_min, t_max)`.
+    /// `test_prim(prim_idx, t_limit)` should return `Some((t, payload))` only when `t < t_limit`.
+    pub fn closest_hit<T, F>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mut test_prim: F,
+    ) -> Option<(u32, f32, T)>
+    where
+        F: FnMut(u32, f32) -> Option<(f32, T)>,
+    {
+        self.closest_hit_leaf(origin, dir, t_min, t_max, |start, end, mut limit| {
+            let mut best: Option<(usize, f32, T)> = None;
+            for (offset, &prim_idx) in self.prim_indices[start..end].iter().enumerate() {
+                if let Some((t, payload)) = test_prim(prim_idx, limit) {
+                    if t > t_min && t < limit {
+                        limit = t;
+                        best = Some((start + offset, t, payload));
+                    }
+                }
+            }
+            best
+        })
+        .map(|(slot, t, payload)| (self.prim_indices[slot], t, payload))
     }
 
     /// Traverses the BVH front-to-back relative to `origin`, culled against `frustum`.
