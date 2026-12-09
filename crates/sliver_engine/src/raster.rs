@@ -502,6 +502,8 @@ pub struct Framebuffer {
     projected: Vec<ProjectedTri>,
     trans_projected: Vec<ProjectedTri>,
     visible_indices: Vec<u32>,
+    /// Draw order as `(depth key << 32) | triangle index`; sorting it avoids moving triangles.
+    draw_order: Vec<u64>,
     strip_hiz: Vec<BandHiZ>,
     strip_bins: Vec<Vec<u32>>,
     strip_trans_bins: Vec<Vec<u32>>,
@@ -558,6 +560,7 @@ impl Framebuffer {
             projected: Vec::with_capacity(1024),
             trans_projected: Vec::with_capacity(256),
             visible_indices: Vec::with_capacity(1024),
+            draw_order: Vec::with_capacity(1024),
             strip_hiz,
             strip_bins,
             strip_trans_bins,
@@ -1363,11 +1366,6 @@ impl Framebuffer {
             return 0;
         }
 
-        // Front-to-back sort (largest 1/z sum first) so nearer walls reject background overdraw.
-        projected_vec.sort_unstable_by(|a, b| b.sort_iz.total_cmp(&a.sort_iz));
-        // Back-to-front sort (smallest 1/z sum first) for proper alpha/additive compositing.
-        trans_projected_vec.sort_unstable_by(|a, b| a.sort_iz.total_cmp(&b.sort_iz));
-
         if has_sky
             && !use_sky_backdrop
             && let Some(sky_id) = active_sky_tex
@@ -1381,28 +1379,20 @@ impl Framebuffer {
             );
         }
 
-        for bin in &mut self.strip_bins {
-            bin.clear();
-        }
-        for (idx, tri) in self.projected.iter().enumerate() {
-            let b0 = tri.min_y / STRIP_ROWS;
-            let b1 = tri.max_y / STRIP_ROWS;
-            let idx_u32 = idx as u32;
-            for bin in &mut self.strip_bins[b0..=b1] {
-                bin.push(idx_u32);
-            }
-        }
-        for bin in &mut self.strip_trans_bins {
-            bin.clear();
-        }
-        for (idx, tri) in self.trans_projected.iter().enumerate() {
-            let b0 = tri.min_y / STRIP_ROWS;
-            let b1 = tri.max_y / STRIP_ROWS;
-            let idx_u32 = idx as u32;
-            for bin in &mut self.strip_trans_bins[b0..=b1] {
-                bin.push(idx_u32);
-            }
-        }
+        // Front-to-back (largest 1/z sum first) so nearer walls reject background overdraw.
+        bin_in_depth_order(
+            &self.projected,
+            |t| !t.sort_iz.to_bits(),
+            &mut self.draw_order,
+            &mut self.strip_bins,
+        );
+        // Back-to-front (smallest 1/z sum first) for proper alpha/additive compositing.
+        bin_in_depth_order(
+            &self.trans_projected,
+            |t| t.sort_iz.to_bits(),
+            &mut self.draw_order,
+            &mut self.strip_trans_bins,
+        );
 
         // Phase 2: rasterize L2-sized horizontal strips in place without buffer copies.
         let width = self.width;
@@ -1525,6 +1515,33 @@ impl Framebuffer {
         }
 
         drawn
+    }
+}
+
+/// Fills the strip bins with triangle indices sorted by `key`. `sort_iz` is a sum of positive
+/// reciprocals, so its raw bits order the same way as its value.
+fn bin_in_depth_order(
+    tris: &[ProjectedTri],
+    key: impl Fn(&ProjectedTri) -> u32,
+    order: &mut Vec<u64>,
+    bins: &mut [Vec<u32>],
+) {
+    order.clear();
+    order.extend(
+        tris.iter()
+            .enumerate()
+            .map(|(i, t)| (u64::from(key(t)) << 32) | i as u64),
+    );
+    order.sort_unstable();
+    for bin in bins.iter_mut() {
+        bin.clear();
+    }
+    for &entry in order.iter() {
+        let idx = entry as u32;
+        let tri = &tris[idx as usize];
+        for bin in &mut bins[tri.min_y / STRIP_ROWS..=tri.max_y / STRIP_ROWS] {
+            bin.push(idx);
+        }
     }
 }
 
