@@ -174,28 +174,28 @@ impl Bvh {
     ) -> Option<(usize, f32)> {
         let o = Vec3::from_array(origin);
         let d = Vec3::from_array(dir);
-        let (slot, t, _) = self
-            .inner
-            .closest_hit_leaf(o, d, t_min, t_max, |start, end, mut limit| {
-                let mut best: Option<(usize, f32, ())> = None;
-                for (offset, tri) in self.ordered_tris[start..end].iter().enumerate() {
-                    if let Some(hit) = ray_triangle_range(
-                        o,
-                        d,
-                        Vec3::from_array(tri.v0),
-                        Vec3::from_array(tri.v1),
-                        Vec3::from_array(tri.v2),
-                        t_min,
-                        limit,
-                    ) {
-                        if hit.t < limit {
-                            limit = hit.t;
-                            best = Some((start + offset, hit.t, ()));
+        let (slot, t, _) =
+            self.inner
+                .closest_hit_leaf(o, d, t_min, t_max, |start, end, mut limit| {
+                    let mut best: Option<(usize, f32, ())> = None;
+                    for (offset, tri) in self.ordered_tris[start..end].iter().enumerate() {
+                        if let Some(hit) = ray_triangle_range(
+                            o,
+                            d,
+                            Vec3::from_array(tri.v0),
+                            Vec3::from_array(tri.v1),
+                            Vec3::from_array(tri.v2),
+                            t_min,
+                            limit,
+                        ) {
+                            if hit.t < limit {
+                                limit = hit.t;
+                                best = Some((start + offset, hit.t, ()));
+                            }
                         }
                     }
-                }
-                best
-            })?;
+                    best
+                })?;
         Some((self.inner.prim_indices()[slot] as usize, t))
     }
 

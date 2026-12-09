@@ -366,10 +366,16 @@ mod tests {
                         },
                         steps as i32,
                     );
-                    let fast_step =
-                        LightStepper16::new_span_rgb256((s, e, s), (e, s, e), steps);
+                    let fast_step = LightStepper16::new_span_rgb256((s, e, s), (e, s, e), steps);
                     assert_eq!(
-                        (ref_step.r, ref_step.g, ref_step.b, ref_step.dr, ref_step.dg, ref_step.db),
+                        (
+                            ref_step.r,
+                            ref_step.g,
+                            ref_step.b,
+                            ref_step.dr,
+                            ref_step.dg,
+                            ref_step.db
+                        ),
                         (
                             fast_step.r,
                             fast_step.g,

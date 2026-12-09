@@ -3705,11 +3705,7 @@ fn scan_textured<
                             let lit = if use_span_fl || per_px_gouraud {
                                 let (fr, fg, fb) = if use_span_fl {
                                     if per_px_gouraud {
-                                        (
-                                            (mr + lr).min(256),
-                                            (mg + lg).min(256),
-                                            (mb + lb).min(256),
-                                        )
+                                        ((mr + lr).min(256), (mg + lg).min(256), (mb + lb).min(256))
                                     } else {
                                         (mr, mg, mb)
                                     }

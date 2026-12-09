@@ -102,7 +102,8 @@ pub fn simplify_coplanar(tris: &[SimplifyTri], cfg: SimplifyConfig) -> Vec<Simpl
         if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] {
             continue;
         }
-        let (normal, plane_d, area2) = tri_plane_f64(verts_f64[v[0]], verts_f64[v[1]], verts_f64[v[2]]);
+        let (normal, plane_d, area2) =
+            tri_plane_f64(verts_f64[v[0]], verts_f64[v[1]], verts_f64[v[2]]);
         if area2 <= 1e-10 {
             continue;
         }
@@ -147,9 +148,15 @@ pub fn simplify_coplanar(tris: &[SimplifyTri], cfg: SimplifyConfig) -> Vec<Simpl
             if locked[va] || incident[va].len() < 2 {
                 continue;
             }
-            if let Some(plan) =
-                evaluate_vertex_collapse(va, &incident[va], &mesh, &verts_f64, max_edge_sq, max_uv_err, min_qual)
-            {
+            if let Some(plan) = evaluate_vertex_collapse(
+                va,
+                &incident[va],
+                &mesh,
+                &verts_f64,
+                max_edge_sq,
+                max_uv_err,
+                min_qual,
+            ) {
                 locked[va] = true;
                 for &nb in &plan.lock_verts {
                     locked[nb] = true;
@@ -162,11 +169,8 @@ pub fn simplify_coplanar(tris: &[SimplifyTri], cfg: SimplifyConfig) -> Vec<Simpl
                     mt.v[corner] = plan.target_vb;
                     mt.uv[corner] = new_uv;
                     mt.vlight[corner] = new_vl;
-                    let (n, d, a2) = tri_plane_f64(
-                        verts_f64[mt.v[0]],
-                        verts_f64[mt.v[1]],
-                        verts_f64[mt.v[2]],
-                    );
+                    let (n, d, a2) =
+                        tri_plane_f64(verts_f64[mt.v[0]], verts_f64[mt.v[1]], verts_f64[mt.v[2]]);
                     mt.normal = n;
                     mt.plane_d = d;
                     mt.area2 = a2;
@@ -186,11 +190,7 @@ pub fn simplify_coplanar(tris: &[SimplifyTri], cfg: SimplifyConfig) -> Vec<Simpl
             continue;
         }
         out.push(SimplifyTri {
-            p: [
-                verts_f32[mt.v[0]],
-                verts_f32[mt.v[1]],
-                verts_f32[mt.v[2]],
-            ],
+            p: [verts_f32[mt.v[0]], verts_f32[mt.v[1]], verts_f32[mt.v[2]]],
             uv: mt.uv,
             color: mt.sig.color,
             vlight: mt.vlight,
