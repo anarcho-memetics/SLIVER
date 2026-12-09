@@ -1,6 +1,7 @@
 use sliver_baker::slvg::SlvgArchive;
 use sliver_engine::engine::World;
-use sliver_engine::slvg::{BakedScene, load_slvg, save_slvg};
+use sliver_engine::scene::make_textures_pow2;
+use sliver_engine::slvg::{BakedScene, load_slvg, load_slvg_file, save_slvg};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -10,10 +11,31 @@ fn usage() {
     eprintln!("  sliver_bake <DOOM.WAD> <MAP_NAME> <output.slvg>");
     eprintln!("  sliver_bake <model.obj> <output.slvg>");
     eprintln!("  sliver_bake --demo <output.slvg>");
+    eprintln!(
+        "  sliver_bake --pow2 <input.slvg> <output.slvg>   (resample textures to powers of two)"
+    );
+}
+
+fn convert_pow2(input: &str, out: &str) -> Result<(), String> {
+    let mut scene = load_slvg_file(Path::new(input))?;
+    let n = make_textures_pow2(&mut scene.textures, &mut scene.world_tris);
+    let bytes = save_slvg(&scene).map_err(|e| format!("encode error: {e}"))?;
+    load_slvg(&bytes).map_err(|e| format!("verification load failed: {e}"))?;
+    std::fs::write(out, &bytes).map_err(|e| format!("failed to write {out}: {e}"))?;
+    println!(
+        "Resampled {n} textures -> {out} ({:.2} MB)",
+        bytes.len() as f64 / 1048576.0
+    );
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, input, out] = args.as_slice()
+        && flag == "--pow2"
+    {
+        return convert_pow2(input, out);
+    }
     let (world, out_path): (World, &str) = match args.as_slice() {
         [flag, out] if flag == "--demo" => (World::demo_room(), out.as_str()),
         [obj, out] => (World::from_obj_file(Path::new(obj))?, out.as_str()),
