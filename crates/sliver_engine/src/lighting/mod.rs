@@ -127,6 +127,8 @@ pub struct SceneLighting {
     lm_point_accum: Vec<[f32; 3]>,
     lm_point_dirty: Vec<u32>,
     lm_point_flags: Vec<u8>,
+    /// Current per-frame budget (ms) for incremental point-light baking.
+    point_bake_budget_ms: f64,
     bvh: Bvh,
     baked_tris: Vec<[BakedVertex; 3]>,
     /// Cached static-only `u8` RGB per triangle vertex.
@@ -361,6 +363,7 @@ impl SceneLighting {
             lm_point_accum: Vec::new(),
             lm_point_dirty: Vec::new(),
             lm_point_flags: Vec::new(),
+            point_bake_budget_ms: POINT_BAKE_BUDGET_MS,
             bvh,
             baked_tris,
             static_u8,
@@ -506,6 +509,7 @@ impl SceneLighting {
             lm_point_accum: Vec::new(),
             lm_point_dirty: Vec::new(),
             lm_point_flags: Vec::new(),
+            point_bake_budget_ms: POINT_BAKE_BUDGET_MS,
             bvh,
             baked_tris,
             static_u8,

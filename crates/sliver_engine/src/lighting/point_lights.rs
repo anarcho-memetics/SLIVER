@@ -351,9 +351,7 @@ impl SceneLighting {
 
             if is_append_only {
                 if self.lm_point_accum.is_empty() {
-                    let len = self.static_luxels.len();
-                    self.lm_point_accum.resize(len, [0.0; 3]);
-                    self.lm_point_flags.resize(len, 0);
+                    self.alloc_point_accum();
                 }
                 let start_idx = self.cached_points.len();
                 for idx in start_idx..self.point_lights.len() {
@@ -397,9 +395,7 @@ impl SceneLighting {
             self.lm_point_dirty.clear();
 
             if !self.point_lights.is_empty() && self.lm_point_accum.is_empty() {
-                let len = self.static_luxels.len();
-                self.lm_point_accum.resize(len, [0.0; 3]);
-                self.lm_point_flags.resize(len, 0);
+                self.alloc_point_accum();
             }
 
             let mut old_cached = std::mem::take(&mut self.cached_points);
@@ -735,7 +731,25 @@ impl SceneLighting {
 }
 
 impl SceneLighting {
-    /// Advances queued dynamic point-light lightmap bakes within `POINT_BAKE_BUDGET_MS`.
+    /// Allocates the per-luxel point-light accumulation buffers.
+    ///
+    /// `vec![0; n]` maps zeroed pages lazily instead of writing every byte, so this costs
+    /// almost nothing up front (an explicit `resize` took ~14 ms on a 3.5 M-luxel atlas and
+    /// showed up as a hitch when the first light was dropped). Pages are faulted in only where
+    /// lights actually touch the atlas.
+    fn alloc_point_accum(&mut self) {
+        let len = self.static_luxels.len();
+        self.lm_point_accum = vec![[0.0f32; 3]; len];
+        self.lm_point_flags = vec![0u8; len];
+    }
+
+    /// Sets the per-frame time budget (ms) for incremental point-light baking, clamped to
+    /// `[0.25, POINT_BAKE_BUDGET_MS]`. The engine lowers it when the frame has little spare time.
+    pub fn set_point_bake_budget_ms(&mut self, ms: f64) {
+        self.point_bake_budget_ms = ms.clamp(0.25, POINT_BAKE_BUDGET_MS);
+    }
+
+    /// Advances queued dynamic point-light lightmap bakes within the per-frame budget.
     pub(super) fn step_pending_point_bakes(
         &mut self,
         render_tris: &[Tri],
@@ -743,9 +757,10 @@ impl SceneLighting {
         lm_h: usize,
     ) {
         let start = std::time::Instant::now();
-        let budget = std::time::Duration::from_secs_f64(POINT_BAKE_BUDGET_MS * 1e-3);
+        let budget = std::time::Duration::from_secs_f64(self.point_bake_budget_ms * 1e-3);
 
         while !self.pending_bakes.is_empty() {
+            let chunk_start = std::time::Instant::now();
             let (light_idx, pl, static_batch, single_batch, multi_batch, done) = {
                 let job = &mut self.pending_bakes[0];
                 let end = (job.cursor + POINT_BAKE_CHUNK_TRIS).min(job.cands.len());
@@ -850,7 +865,10 @@ impl SceneLighting {
                 self.pending_bakes.remove(0);
             }
 
-            if start.elapsed() >= budget {
+            // Always finish at least one chunk (progress guarantee); then stop before starting
+            // a chunk that would be expected to overrun the budget.
+            let last_chunk = chunk_start.elapsed();
+            if start.elapsed() + last_chunk >= budget {
                 break;
             }
         }

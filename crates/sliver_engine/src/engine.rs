@@ -155,6 +155,11 @@ struct PendingSample {
     drawn: usize,
 }
 
+/// Frame time (ms) the dynamic-light bake budget aims to stay within (60 FPS).
+const FRAME_TARGET_MS: f32 = 1000.0 / 60.0;
+/// Time (ms) reserved for presenting the frame to the window.
+const PRESENT_MARGIN_MS: f32 = 1.5;
+
 /// Headless engine core: physics, camera, rasterizer, stereo SBS, and rolling profiler.
 pub struct Engine {
     collision_tris: Vec<Tri>,
@@ -181,6 +186,8 @@ pub struct Engine {
     sliver_count: usize,
     fb: Framebuffer,
     stereo_renderer: StereoRenderer,
+    /// Smoothed cost (ms) of everything except the lighting pass; sizes the point-light bake budget.
+    nonlight_ms_ema: f32,
     pub stereo: StereoConfig,
     pub perf: PerfMonitor,
     walk_cfg: WalkConfig,
@@ -290,6 +297,7 @@ impl Engine {
             sliver_count,
             fb: Framebuffer::new(width, height),
             stereo_renderer: StereoRenderer::new(),
+            nonlight_ms_ema: 0.0,
             stereo: StereoConfig::cardboard(),
             perf: PerfMonitor::new(),
             walk_cfg: scene.walk_cfg,
@@ -758,6 +766,11 @@ impl Engine {
         if self.cfg.vertex_lighting
             && let Some(l) = self.lighting.as_mut()
         {
+            // Spend only the time this frame has left for a 60 FPS target on incremental
+            // point-light baking (lights then appear a little later in heavy views instead of
+            // dropping the frame rate).
+            let spare = FRAME_TARGET_MS - self.nonlight_ms_ema - PRESENT_MARGIN_MS;
+            l.set_point_bake_budget_ms(f64::from(spare));
             l.sync_door_valves(&self.entities);
             l.update_frame(
                 &mut self.world_tris,
@@ -921,6 +934,8 @@ impl Engine {
         let w = self.fb.width;
         let h = self.fb.height;
         self.perf.draw_hud(&mut self.fb.color, w, h);
+
+        self.nonlight_ms_ema = self.nonlight_ms_ema * 0.8 + (phys_ms + clear_ms + rast_ms) * 0.2;
 
         self.pending_sample = Some(PendingSample {
             phys_ms,
