@@ -4,7 +4,7 @@ use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playgr
 use crate::obj;
 use crate::perf::{FrameSample, PerfMonitor};
 use crate::raster::{
-    Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+    BvhTriCache, Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
 };
 use crate::raycast;
 use crate::scene::{
@@ -160,6 +160,7 @@ pub struct Engine {
     collision_tris: Vec<Tri>,
     world_tris: Vec<Tri>,
     world_bvh: Bvh,
+    world_bvh_cache: BvhTriCache,
     collision_bvh: Bvh,
     world_textures: Vec<Texture>,
     skybox: Option<Skybox3D>,
@@ -225,6 +226,7 @@ impl Engine {
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
         let collision_bvh = raycast::build_scene_bvh(&collision_tris);
         let world_bvh = raycast::build_scene_bvh(&world_tris);
+        let world_bvh_cache = BvhTriCache::build(&world_tris, &world_bvh);
 
         let eye_offset = Vec3::new(0.0, scene.eye_height - scene.walk_cfg.radius, 0.0);
         let walker = Walker::new(scene.walk_cfg, scene.body_start);
@@ -268,6 +270,7 @@ impl Engine {
             collision_bvh,
             world_tris,
             world_bvh,
+            world_bvh_cache,
             world_textures: scene.textures,
             skybox: scene.skybox,
             entities,
@@ -341,6 +344,7 @@ impl Engine {
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         self.collision_bvh = raycast::build_scene_bvh(&self.collision_tris);
         self.world_bvh = raycast::build_scene_bvh(&self.world_tris);
+        self.world_bvh_cache = BvhTriCache::build(&self.world_tris, &self.world_bvh);
     }
 
     pub fn toggle_fog(&mut self) {
@@ -393,6 +397,9 @@ impl Engine {
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
+        self.collision_bvh = raycast::build_scene_bvh(&self.collision_tris);
+        self.world_bvh = raycast::build_scene_bvh(&self.world_tris);
+        self.world_bvh_cache = BvhTriCache::build(&self.world_tris, &self.world_bvh);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
         } else {
@@ -883,9 +890,10 @@ impl Engine {
                 self.fb.capture_skybox_and_clear_depth();
             }
             self.fb.set_flashlight(flashlight);
-            let mut drawn = self.fb.draw_triangles_bvh_lightmapped_pvs(
+            let mut drawn = self.fb.draw_triangles_bvh_cached(
                 &self.world_tris,
-                Some(&self.world_bvh),
+                &self.world_bvh,
+                &self.world_bvh_cache,
                 &self.world_textures,
                 lightmap,
                 active_pvs,

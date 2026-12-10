@@ -331,6 +331,79 @@ impl Texture {
     }
 }
 
+/// Nearest power of two to `n` in log space (compares `n` with the geometric mean).
+fn nearest_pow2(n: usize) -> usize {
+    let lo = if n.is_power_of_two() {
+        n
+    } else {
+        n.next_power_of_two() >> 1
+    };
+    if n * n > 2 * lo * lo { lo * 2 } else { lo }
+}
+
+impl Texture {
+    /// Bilinear resample to `nw x nh` with wrap-around, so tiling textures stay seamless.
+    fn resampled(&self, nw: usize, nh: usize) -> Self {
+        let (w, h) = (self.width, self.height);
+        let mut out = Vec::with_capacity(nw * nh);
+        for y in 0..nh {
+            let fy = (y as f32 + 0.5) * h as f32 / nh as f32 - 0.5;
+            let y0 = fy.floor();
+            let wy = ((fy - y0) * 256.0) as u32;
+            let y0 = (y0 as isize).rem_euclid(h as isize) as usize;
+            let y1 = (y0 + 1) % h;
+            for x in 0..nw {
+                let fx = (x as f32 + 0.5) * w as f32 / nw as f32 - 0.5;
+                let x0 = fx.floor();
+                let wx = ((fx - x0) * 256.0) as u32;
+                let x0 = (x0 as isize).rem_euclid(w as isize) as usize;
+                let x1 = (x0 + 1) % w;
+                let (a, b) = (self.pixels[y0 * w + x0], self.pixels[y0 * w + x1]);
+                let (c, d) = (self.pixels[y1 * w + x0], self.pixels[y1 * w + x1]);
+                let mut texel = 0u32;
+                for shift in [0u32, 8, 16, 24] {
+                    let ch = |t: u32| (t >> shift) & 0xFF;
+                    let top = ch(a) * (256 - wx) + ch(b) * wx;
+                    let bot = ch(c) * (256 - wx) + ch(d) * wx;
+                    let v = (top * (256 - wy) + bot * wy + (1 << 15)) >> 16;
+                    texel |= v.min(255) << shift;
+                }
+                out.push(texel);
+            }
+        }
+        Self::from_pixels(nw, nh, out, self.has_alpha)
+    }
+}
+
+/// Resamples every non-power-of-two texture to the nearest power of two and rescales the texel
+/// space UVs of `tris` to match. Power-of-two textures get mipmaps and the fast sampling path;
+/// the others pay two integer divisions per pixel and always read the full-resolution image.
+/// Returns how many textures changed.
+pub fn make_textures_pow2(textures: &mut [Texture], tris: &mut [Tri]) -> usize {
+    let mut scale: Vec<Option<[f32; 2]>> = vec![None; textures.len()];
+    let mut changed = 0;
+    for (tex, slot) in textures.iter_mut().zip(scale.iter_mut()) {
+        if tex.pow2.is_some() || tex.width == 0 || tex.height == 0 {
+            continue;
+        }
+        let (nw, nh) = (nearest_pow2(tex.width), nearest_pow2(tex.height));
+        *slot = Some([nw as f32 / tex.width as f32, nh as f32 / tex.height as f32]);
+        *tex = tex.resampled(nw, nh);
+        changed += 1;
+    }
+    if changed > 0 {
+        for tri in tris.iter_mut() {
+            if let Some(Some([su, sv])) = scale.get(usize::from(tri.tex_id)) {
+                for uv in [&mut tri.uv0, &mut tri.uv1, &mut tri.uv2] {
+                    uv[0] *= su;
+                    uv[1] *= sv;
+                }
+            }
+        }
+    }
+    changed
+}
+
 #[inline]
 fn avg4_packed(a: u32, b: u32, c: u32, d: u32) -> u32 {
     let al =
@@ -974,6 +1047,35 @@ pub fn build_playground() -> Vec<Tri> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pow2_conversion_keeps_uv_mapping_and_skips_pow2() {
+        // 3x5 texture with a horizontal gradient; UV (1.5, 2.5) is the texture center.
+        let px: Vec<u32> = (0..15).map(|i| ((i % 3) as u32 * 100) << 16).collect();
+        let mut textures = vec![Texture::new(3, 5, px), Texture::new(4, 4, vec![7; 16])];
+        let tri = Tri::new_textured(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            [1.5, 2.5],
+            [3.0, 5.0],
+            [0.0, 0.0],
+            [255, 255, 255],
+            0,
+            255,
+        );
+        let mut other = tri;
+        other.tex_id = 1;
+        let mut tris = [tri, other];
+        assert_eq!(make_textures_pow2(&mut textures, &mut tris), 1);
+        assert_eq!((textures[0].width, textures[0].height), (4, 4)); // 3 -> 4 and 5 -> 4
+        assert!(textures[0].pow2.is_some() && !textures[0].mips.is_empty());
+        // Full wrap range still maps to the full texture, and the pow2 texture is untouched.
+        assert_eq!(tris[0].uv0, [2.0, 2.0]);
+        assert_eq!(tris[0].uv1, [4.0, 4.0]);
+        assert_eq!(tris[1].uv1, [3.0, 5.0]);
+        assert_eq!(textures[1].pixels, vec![7; 16]);
+    }
 
     #[test]
     fn generates_uniform_pow2_mipmap_chain() {

@@ -8,6 +8,7 @@ use crate::motion::ContactResponse;
 use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Skybox3D, Texture, Tri};
 use crate::wad::WadDoor;
 use sliver_baker::pvs::{PvsConfig, PvsData, PvsTriInput, bake_pvs};
+use sliver_baker::simplify::{SimplifyConfig, SimplifyTri, simplify_coplanar};
 use sliver_baker::slvg::{
     CHUNK_BAKE, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_LMAP, CHUNK_META, CHUNK_PVS, CHUNK_TEXS,
     SlvgArchive, SlvgArchiveWriter, SlvgError, SlvgReader, SlvgWriter, decode_baked_tris,
@@ -53,10 +54,27 @@ impl BakedScene {
     /// Subdivides and bakes lighting for `world` using the engine's standard profiles.
     pub fn from_world(world: World) -> Self {
         let collision_tris = world.tris;
+        let render_base = if world.is_external_map {
+            let simplified = simplify_external_tris(&collision_tris);
+            if simplified.len() < collision_tris.len() {
+                let saved = collision_tris.len() - simplified.len();
+                let pct = (saved as f64 * 100.0) / collision_tris.len().max(1) as f64;
+                eprintln!(
+                    "[SIMPLIFY] '{}': {} -> {} tris (-{} tris, -{pct:.1}%)",
+                    world.name,
+                    collision_tris.len(),
+                    simplified.len(),
+                    saved
+                );
+            }
+            simplified
+        } else {
+            collision_tris.clone()
+        };
         let (world_tris, lighting) = if !world.is_external_map {
             let (lights, seeds) = demo_room_lights();
             let (rt, st) = SceneLighting::bake(
-                &collision_tris,
+                &render_base,
                 &world.textures,
                 &lights,
                 &seeds,
@@ -68,7 +86,7 @@ impl BakedScene {
         } else if !world.light_hints.is_empty() || !world.light_seeds.is_empty() {
             let (lights, seeds) = lights_from_wad_hints(&world.light_hints, &world.light_seeds);
             let (rt, st) = SceneLighting::bake(
-                &collision_tris,
+                &render_base,
                 &world.textures,
                 &lights,
                 &seeds,
@@ -78,7 +96,7 @@ impl BakedScene {
             );
             (rt, Some(st))
         } else {
-            (collision_tris.clone(), None)
+            (render_base, None)
         };
 
         let pvs = lighting.as_ref().map(|st| {
@@ -127,6 +145,50 @@ impl BakedScene {
             doors: world.doors,
         }
     }
+}
+
+fn simplify_external_tris(tris: &[Tri]) -> Vec<Tri> {
+    let input: Vec<SimplifyTri> = tris
+        .iter()
+        .map(|t| SimplifyTri {
+            p: [
+                [t.p0.x, t.p0.y, t.p0.z],
+                [t.p1.x, t.p1.y, t.p1.z],
+                [t.p2.x, t.p2.y, t.p2.z],
+            ],
+            uv: [t.uv0, t.uv1, t.uv2],
+            color: t.color,
+            vlight: t.vlight,
+            light: t.light,
+            tex_id: t.tex_id,
+            mat_flags: t.mat_flags.0,
+            opacity: t.opacity,
+            scroll_uv: t.scroll_uv,
+            skip: t.tex_id == SKY_TEX,
+        })
+        .collect();
+    let simplified = simplify_coplanar(&input, SimplifyConfig::default());
+    simplified
+        .into_iter()
+        .map(|st| {
+            let mut t = Tri::new_textured(
+                Vec3::new(st.p[0][0], st.p[0][1], st.p[0][2]),
+                Vec3::new(st.p[1][0], st.p[1][1], st.p[1][2]),
+                Vec3::new(st.p[2][0], st.p[2][1], st.p[2][2]),
+                st.uv[0],
+                st.uv[1],
+                st.uv[2],
+                st.color,
+                st.tex_id,
+                st.light,
+            );
+            t.vlight = st.vlight;
+            t.mat_flags = MaterialFlags(st.mat_flags);
+            t.opacity = st.opacity;
+            t.scroll_uv = st.scroll_uv;
+            t
+        })
+        .collect()
 }
 
 /// Serializes a `BakedScene` into a self-verifying `.slvg` v1 byte buffer.

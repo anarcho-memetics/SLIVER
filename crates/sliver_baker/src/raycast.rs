@@ -107,7 +107,7 @@ pub fn ray_triangle(
 #[derive(Debug, Clone)]
 pub struct Bvh {
     inner: sliver_math::Bvh,
-    tris: Vec<Triangle>,
+    ordered_tris: Vec<Triangle>,
 }
 
 const MAX_LEAF_TRIS: usize = 4;
@@ -125,7 +125,15 @@ impl Bvh {
             })
             .collect();
         let inner = sliver_math::Bvh::build_with_leaf_size(&bounds, MAX_LEAF_TRIS);
-        Self { inner, tris }
+        let ordered_tris = inner
+            .prim_indices()
+            .iter()
+            .map(|&idx| tris[idx as usize])
+            .collect();
+        Self {
+            inner,
+            ordered_tris,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -136,18 +144,23 @@ impl Bvh {
     pub fn any_hit(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
         let o = Vec3::from_array(origin);
         let d = Vec3::from_array(dir);
-        self.inner.any_hit(o, d, t_min, t_max, |idx| {
-            let tri = &self.tris[idx as usize];
-            ray_triangle_range(
-                o,
-                d,
-                Vec3::from_array(tri.v0),
-                Vec3::from_array(tri.v1),
-                Vec3::from_array(tri.v2),
-                t_min,
-                t_max,
-            )
-            .is_some()
+        self.inner.any_hit_leaf(o, d, t_min, t_max, |start, end| {
+            for tri in &self.ordered_tris[start..end] {
+                if ray_triangle_range(
+                    o,
+                    d,
+                    Vec3::from_array(tri.v0),
+                    Vec3::from_array(tri.v1),
+                    Vec3::from_array(tri.v2),
+                    t_min,
+                    t_max,
+                )
+                .is_some()
+                {
+                    return true;
+                }
+            }
+            false
         })
     }
 
@@ -161,25 +174,28 @@ impl Bvh {
     ) -> Option<(usize, f32)> {
         let o = Vec3::from_array(origin);
         let d = Vec3::from_array(dir);
-        let best = std::cell::Cell::new((usize::MAX, f32::INFINITY));
-        let _ = self.inner.any_hit(o, d, t_min, t_max, |idx| {
-            let tri = &self.tris[idx as usize];
-            let cur_max = best.get().1.min(t_max);
-            if let Some(hit) = ray_triangle_range(
-                o,
-                d,
-                Vec3::from_array(tri.v0),
-                Vec3::from_array(tri.v1),
-                Vec3::from_array(tri.v2),
-                t_min,
-                cur_max,
-            ) {
-                best.set((idx as usize, hit.t));
-            }
-            false
-        });
-        let (idx, t) = best.get();
-        (idx != usize::MAX && t.is_finite()).then_some((idx, t))
+        let (slot, t, _) =
+            self.inner
+                .closest_hit_leaf(o, d, t_min, t_max, |start, end, mut limit| {
+                    let mut best: Option<(usize, f32, ())> = None;
+                    for (offset, tri) in self.ordered_tris[start..end].iter().enumerate() {
+                        if let Some(hit) = ray_triangle_range(
+                            o,
+                            d,
+                            Vec3::from_array(tri.v0),
+                            Vec3::from_array(tri.v1),
+                            Vec3::from_array(tri.v2),
+                            t_min,
+                            limit,
+                        ) && hit.t < limit
+                        {
+                            limit = hit.t;
+                            best = Some((start + offset, hit.t, ()));
+                        }
+                    }
+                    best
+                })?;
+        Some((self.inner.prim_indices()[slot] as usize, t))
     }
 
     /// Returns the nearest hit distance `t` in `[t_min, t_max]`, if any.

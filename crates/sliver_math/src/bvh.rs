@@ -140,6 +140,54 @@ impl Bvh {
         }
     }
 
+    /// Clears `out`, appends coalesced `[start, end)` leaf ranges into `prim_indices()`
+    /// potentially visible inside `frustum`, and returns the total candidate primitive count.
+    pub fn query_frustum_ranges(&self, frustum: &Frustum, out: &mut Vec<(u32, u32)>) -> usize {
+        out.clear();
+        if self.nodes.is_empty() {
+            return 0;
+        }
+
+        let mut total = 0usize;
+        let mut stack = [(0u32, 0u8); 64];
+        stack[0] = (0, frustum.initial_mask);
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (idx, mask) = stack[sp];
+            let node = &self.nodes[idx as usize];
+
+            let next_mask = if mask == 0 {
+                0
+            } else {
+                match frustum.test_aabb_masked(node.aabb(), mask) {
+                    (FrustumHit::Outside, _) => continue,
+                    (FrustumHit::Inside, _) => 0,
+                    (FrustumHit::Partial, m) => m,
+                }
+            };
+
+            if node.is_leaf() {
+                let start = node.right_or_first;
+                let end = start + node.count;
+                total += node.count as usize;
+                if let Some(last) = out.last_mut() {
+                    if last.1 == start {
+                        last.1 = end;
+                        continue;
+                    }
+                }
+                out.push((start, end));
+            } else {
+                stack[sp] = (node.right_or_first, next_mask);
+                stack[sp + 1] = (idx + 1, next_mask);
+                sp += 2;
+            }
+        }
+        total
+    }
+
     /// Clears `out` and appends primitive indices whose bounds intersect `(center, radius)`.
     pub fn query_sphere(&self, center: Vec3, radius: f32, out: &mut Vec<u32>) {
         out.clear();
@@ -198,18 +246,18 @@ impl Bvh {
         }
     }
 
-    /// Returns `true` if any primitive blocks the ray on `(t_min, t_max)`.
-    /// Visits the closer child first to terminate occlusion queries early.
-    pub fn any_hit<F>(
+    /// Returns `true` if `test_leaf(start, end)` returns `true` for any leaf hit on `(t_min, t_max)`.
+    /// Lets callers storing primitives in `prim_indices()` order scan leaves sequentially in L1.
+    pub fn any_hit_leaf<F>(
         &self,
         origin: Vec3,
         dir: Vec3,
         t_min: f32,
         t_max: f32,
-        mut test_prim: F,
+        mut test_leaf: F,
     ) -> bool
     where
-        F: FnMut(u32) -> bool,
+        F: FnMut(usize, usize) -> bool,
     {
         if self.nodes.is_empty() || t_max <= t_min {
             return false;
@@ -234,10 +282,8 @@ impl Bvh {
             if node.is_leaf() {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
-                for &prim_idx in &self.prim_indices[start..end] {
-                    if test_prim(prim_idx) {
-                        return true;
-                    }
+                if test_leaf(start, end) {
+                    return true;
                 }
             } else {
                 let left = idx + 1;
@@ -275,18 +321,41 @@ impl Bvh {
         false
     }
 
-    /// Finds the closest hit along the ray on `(t_min, t_max)`.
-    /// `test_prim(prim_idx, t_limit)` should return `Some((t, payload))` only when `t < t_limit`.
-    pub fn closest_hit<T, F>(
+    /// Returns `true` if any primitive blocks the ray on `(t_min, t_max)`.
+    /// Visits the closer child first to terminate occlusion queries early.
+    pub fn any_hit<F>(
         &self,
         origin: Vec3,
         dir: Vec3,
         t_min: f32,
         t_max: f32,
         mut test_prim: F,
-    ) -> Option<(u32, f32, T)>
+    ) -> bool
     where
-        F: FnMut(u32, f32) -> Option<(f32, T)>,
+        F: FnMut(u32) -> bool,
+    {
+        self.any_hit_leaf(origin, dir, t_min, t_max, |start, end| {
+            for &prim_idx in &self.prim_indices[start..end] {
+                if test_prim(prim_idx) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Finds the closest hit on `(t_min, t_max)` passing leaf slice bounds `(start, end, best_t)`.
+    /// `test_leaf` should return `Some((slot, t, payload))` with `t > t_min && t < best_t`.
+    pub fn closest_hit_leaf<T, F>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mut test_leaf: F,
+    ) -> Option<(usize, f32, T)>
+    where
+        F: FnMut(usize, usize, f32) -> Option<(usize, f32, T)>,
     {
         if self.nodes.is_empty() || t_max <= t_min {
             return None;
@@ -301,7 +370,7 @@ impl Bvh {
         let mut sp = 1usize;
 
         let mut best_t = t_max;
-        let mut best: Option<(u32, f32, T)> = None;
+        let mut best: Option<(usize, f32, T)> = None;
 
         while sp > 0 {
             sp -= 1;
@@ -314,12 +383,10 @@ impl Bvh {
             if node.is_leaf() {
                 let start = node.right_or_first as usize;
                 let end = start + node.count as usize;
-                for &prim_idx in &self.prim_indices[start..end] {
-                    if let Some((t, payload)) = test_prim(prim_idx, best_t) {
-                        if t > t_min && t < best_t {
-                            best_t = t;
-                            best = Some((prim_idx, t, payload));
-                        }
+                if let Some((slot, t, payload)) = test_leaf(start, end, best_t) {
+                    if t > t_min && t < best_t {
+                        best_t = t;
+                        best = Some((slot, t, payload));
                     }
                 }
             } else {
@@ -356,6 +423,34 @@ impl Bvh {
             }
         }
         best
+    }
+
+    /// Finds the closest hit along the ray on `(t_min, t_max)`.
+    /// `test_prim(prim_idx, t_limit)` should return `Some((t, payload))` only when `t < t_limit`.
+    pub fn closest_hit<T, F>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_min: f32,
+        t_max: f32,
+        mut test_prim: F,
+    ) -> Option<(u32, f32, T)>
+    where
+        F: FnMut(u32, f32) -> Option<(f32, T)>,
+    {
+        self.closest_hit_leaf(origin, dir, t_min, t_max, |start, end, mut limit| {
+            let mut best: Option<(usize, f32, T)> = None;
+            for (offset, &prim_idx) in self.prim_indices[start..end].iter().enumerate() {
+                if let Some((t, payload)) = test_prim(prim_idx, limit) {
+                    if t > t_min && t < limit {
+                        limit = t;
+                        best = Some((start + offset, t, payload));
+                    }
+                }
+            }
+            best
+        })
+        .map(|(slot, t, payload)| (self.prim_indices[slot], t, payload))
     }
 
     /// Traverses the BVH front-to-back relative to `origin`, culled against `frustum`.
@@ -731,5 +826,45 @@ mod tests {
             true
         });
         assert_eq!(order, vec![1, 0]);
+    }
+
+    #[test]
+    fn frustum_ranges_match_query_frustum_in_exact_order() {
+        let mut boxes = Vec::new();
+        for x in -4..=4 {
+            for z in -10..=2 {
+                let p = Vec3::new(x as f32 * 3.0, 0.0, z as f32 * 3.0);
+                boxes.push(Aabb::new(
+                    p - Vec3::new(0.5, 0.5, 0.5),
+                    p + Vec3::new(0.5, 0.5, 0.5),
+                ));
+            }
+        }
+        let bvh = Bvh::build(&boxes);
+        let focal = 180.0 / (30.0_f32.to_radians()).tan();
+        let frustum = Frustum::from_camera(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            640.0,
+            360.0,
+            focal,
+            0.1,
+            Some(25.0),
+        );
+
+        let mut flat = Vec::new();
+        bvh.query_frustum(&frustum, &mut flat);
+
+        let mut ranges = Vec::new();
+        let count = bvh.query_frustum_ranges(&frustum, &mut ranges);
+        assert_eq!(count, flat.len());
+
+        let mut expanded = Vec::with_capacity(count);
+        for (s, e) in ranges {
+            expanded.extend_from_slice(&bvh.prim_indices()[s as usize..e as usize]);
+        }
+        assert_eq!(expanded, flat);
     }
 }

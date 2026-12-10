@@ -1,11 +1,27 @@
 # Lighting & Shadow System — Sliver Engine
 
 ## Architecture Principles
-- **Zero external dependencies:** `std` only (node graph, `.ini` parser, versioned little-endian binary codec, offline raycasting, and `std::thread` parallelism).
+- **No external dependencies in the baker:** `sliver_baker` uses `std` only (node graph, `.ini` parser, versioned little-endian binary codec, offline raycasting, and `std::thread` parallelism). `sliver_engine` uses `rayon` for its thread pools.
 - **No `unsafe` in core:** `sliver_engine` and `sliver_baker` enforce `#![forbid(unsafe_code)]`.
-- **Renderer-agnostic data:** per-vertex baked lighting (works identically on the CPU software rasterizer and a future `wgpu` backend; no lightmaps on the software path).
-- **Zero per-frame allocations and zero runtime raycasting:** fixed-capacity ring buffer for BFS, `u32` generation stamps, and a dirty-node list for selective resets.
+- **Renderer-agnostic data:** per-vertex baked lighting plus an offline lightmap atlas (see *Current implementation status*).
+- **Bounded per-frame work:** the graph propagation uses a fixed-capacity ring buffer for BFS, `u32` generation stamps, and a dirty-node list for selective resets. The optional `Hybrid` GI mode and the dynamic point-light bake do cast rays at runtime, within a per-frame time budget.
 - **Target budget on Android ARM64:** ≤ 1 ms total lighting cost per frame, verified with the `F9` HUD.
+
+---
+
+## Current implementation status
+
+This document keeps the original design rules (the sections below). The engine has since grown past that first plan, and the points that changed are:
+
+- **Lightmaps exist.** `sliver_baker::lightmap` bakes a lightmap atlas offline, and the rasterizer samples it per pixel. Per-vertex Gouraud lighting (Rule 7) is still used and can be toggled with `L`.
+- **Radiosity.** `sliver_baker::radiosity` solves multi-bounce diffuse radiosity into the atlas. The `SLIVER_RADIOSITY` environment variable selects the mode: `off` (legacy light graph), `direct`, `only` (indirect only) or the default combined mode.
+- **Potentially visible sets.** `sliver_baker::pvs` bakes a cell-based PVS that the renderer uses to skip hidden geometry (toggle with `P`).
+- **Dynamic point lights.** Up to 16 lights can be dropped at runtime (`G`). Each light's contribution to the lightmap is baked incrementally, within a 3 ms per-frame budget and nearest triangles first, so adding a light does not stall the frame; the light takes effect once its bake finishes. `C` clears them.
+- **Reactive GI.** `I` cycles `Off`, `PureGraph` (no runtime raycasts) and `Hybrid` (exact BVH ray hits feeding the same light-graph bounce network).
+- **Doors.** Lighting is aware of doors: the graph applies a walking-distance penalty across closed doors, and lightmap contributions that pass through a door are tracked per door.
+- **Baked scenes.** The `.slvg` container stores the render and collision geometry, textures, doors, the baked lighting (light graph and lightmap) and the PVS, so startup does no baking. `sliver_bake` produces it.
+- **Mesh preparation at bake time.** Rule 7A subdivision, and a coplanar-vertex simplifier for external render geometry (collision geometry is not simplified).
+- **Shadows and occlusion.** Entity occlusion on the node graph (Rule 5) lives in `sliver_baker::dynamic`, and the engine emits per-pixel multiplicative shadow decals on up to two receiving planes for dynamic entities. The phased plan at the end of this file is the original roadmap, not a statement of what is missing.
 
 ---
 

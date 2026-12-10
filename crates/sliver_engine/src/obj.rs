@@ -320,7 +320,7 @@ fn load_obj_map_inner(path: &Path, allow_skybox: bool) -> Result<ObjMap, String>
         None
     };
 
-    build_obj_map(
+    let mut map = build_obj_map(
         name,
         &text,
         materials,
@@ -329,7 +329,9 @@ fn load_obj_map_inner(path: &Path, allow_skybox: bool) -> Result<ObjMap, String>
         sky_tex_id,
         skybox,
         sidecar,
-    )
+    )?;
+    crate::scene::make_textures_pow2(&mut map.textures, &mut map.tris);
+    Ok(map)
 }
 
 #[allow(clippy::too_many_arguments)]

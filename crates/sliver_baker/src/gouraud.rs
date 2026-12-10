@@ -59,6 +59,37 @@ impl RgbLightFp16 {
     }
 }
 
+/// Exact reciprocal multipliers `ceil(2^32 / k)` for `k in 1..=16`.
+/// For `|d| <= 256`, `((|d| as u64) * RECIP[k]) >> 16 == ((|d| << 16) / k)` identically.
+const INV_STEP_RECIP: [u64; 17] = [
+    0,
+    1u64 << 32,
+    (1u64 << 32) / 2,
+    (1u64 << 32).div_ceil(3),
+    (1u64 << 32) / 4,
+    (1u64 << 32).div_ceil(5),
+    (1u64 << 32).div_ceil(6),
+    (1u64 << 32).div_ceil(7),
+    (1u64 << 32) / 8,
+    (1u64 << 32).div_ceil(9),
+    (1u64 << 32).div_ceil(10),
+    (1u64 << 32).div_ceil(11),
+    (1u64 << 32).div_ceil(12),
+    (1u64 << 32).div_ceil(13),
+    (1u64 << 32).div_ceil(14),
+    (1u64 << 32).div_ceil(15),
+    (1u64 << 32) / 16,
+];
+
+#[inline(always)]
+fn step_delta_rgb256(s: u32, e: u32, recip: u64) -> i32 {
+    if e >= s {
+        (((e - s) as u64 * recip) >> 16) as i32
+    } else {
+        -((((s - e) as u64 * recip) >> 16) as i32)
+    }
+}
+
 /// Zero-allocation `16.16` fixed-point linear stepper for triangle edges (along Y)
 /// and horizontal raster spans (along X).
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +124,55 @@ impl LightStepper16 {
             r: s.r,
             g: s.g,
             b: s.b,
+            dr,
+            dg,
+            db,
+        }
+    }
+
+    /// Division-free linear stepper for `0..=256` RGB span endpoints over `steps <= 16`.
+    /// Matches `LightStepper16::new` bit-for-bit without executing integer divisions.
+    #[inline(always)]
+    pub fn new_span_rgb256(start: (u32, u32, u32), end: (u32, u32, u32), steps: usize) -> Self {
+        let sr = start.0.min(MAX_LIGHT_U32);
+        let sg = start.1.min(MAX_LIGHT_U32);
+        let sb = start.2.min(MAX_LIGHT_U32);
+        let (dr, dg, db) = if steps == 16 {
+            let er = end.0.min(MAX_LIGHT_U32) as i32;
+            let eg = end.1.min(MAX_LIGHT_U32) as i32;
+            let eb = end.2.min(MAX_LIGHT_U32) as i32;
+            (
+                (er - sr as i32) << 12,
+                (eg - sg as i32) << 12,
+                (eb - sb as i32) << 12,
+            )
+        } else if steps > 0 && steps < INV_STEP_RECIP.len() {
+            let er = end.0.min(MAX_LIGHT_U32);
+            let eg = end.1.min(MAX_LIGHT_U32);
+            let eb = end.2.min(MAX_LIGHT_U32);
+            let recip = INV_STEP_RECIP[steps];
+            (
+                step_delta_rgb256(sr, er, recip),
+                step_delta_rgb256(sg, eg, recip),
+                step_delta_rgb256(sb, eb, recip),
+            )
+        } else if steps > 0 {
+            let er = (end.0.min(MAX_LIGHT_U32) as i32) << FP_SHIFT;
+            let eg = (end.1.min(MAX_LIGHT_U32) as i32) << FP_SHIFT;
+            let eb = (end.2.min(MAX_LIGHT_U32) as i32) << FP_SHIFT;
+            let st = steps as i32;
+            (
+                (er - ((sr as i32) << FP_SHIFT)) / st,
+                (eg - ((sg as i32) << FP_SHIFT)) / st,
+                (eb - ((sb as i32) << FP_SHIFT)) / st,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        Self {
+            r: (sr as i32) << FP_SHIFT,
+            g: (sg as i32) << FP_SHIFT,
+            b: (sb as i32) << FP_SHIFT,
             dr,
             dg,
             db,
@@ -264,6 +344,50 @@ mod tests {
             }
             left_edge.step_once();
             right_edge.step_once();
+        }
+    }
+
+    #[test]
+    fn new_span_rgb256_matches_new_bit_for_bit() {
+        let samples = [0u32, 1, 7, 64, 127, 128, 255, 256];
+        for steps in 0..=16usize {
+            for &s in &samples {
+                for &e in &samples {
+                    let ref_step = LightStepper16::new(
+                        RgbLightFp16 {
+                            r: (s as i32) << FP_SHIFT,
+                            g: (e as i32) << FP_SHIFT,
+                            b: (s as i32) << FP_SHIFT,
+                        },
+                        RgbLightFp16 {
+                            r: (e as i32) << FP_SHIFT,
+                            g: (s as i32) << FP_SHIFT,
+                            b: (e as i32) << FP_SHIFT,
+                        },
+                        steps as i32,
+                    );
+                    let fast_step = LightStepper16::new_span_rgb256((s, e, s), (e, s, e), steps);
+                    assert_eq!(
+                        (
+                            ref_step.r,
+                            ref_step.g,
+                            ref_step.b,
+                            ref_step.dr,
+                            ref_step.dg,
+                            ref_step.db
+                        ),
+                        (
+                            fast_step.r,
+                            fast_step.g,
+                            fast_step.b,
+                            fast_step.dr,
+                            fast_step.dg,
+                            fast_step.db
+                        ),
+                        "mismatch for steps={steps}, s={s}, e={e}"
+                    );
+                }
+            }
         }
     }
 }

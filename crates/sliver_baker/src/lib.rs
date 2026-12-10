@@ -12,6 +12,7 @@ pub mod pvs;
 pub mod radiosity;
 pub mod raycast;
 pub mod seeder;
+pub mod simplify;
 pub mod slvg;
 pub mod subdivide;
 pub mod weights;
