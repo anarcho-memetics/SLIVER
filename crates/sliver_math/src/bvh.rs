@@ -140,6 +140,54 @@ impl Bvh {
         }
     }
 
+    /// Clears `out`, appends coalesced `[start, end)` leaf ranges into `prim_indices()`
+    /// potentially visible inside `frustum`, and returns the total candidate primitive count.
+    pub fn query_frustum_ranges(&self, frustum: &Frustum, out: &mut Vec<(u32, u32)>) -> usize {
+        out.clear();
+        if self.nodes.is_empty() {
+            return 0;
+        }
+
+        let mut total = 0usize;
+        let mut stack = [(0u32, 0u8); 64];
+        stack[0] = (0, frustum.initial_mask);
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (idx, mask) = stack[sp];
+            let node = &self.nodes[idx as usize];
+
+            let next_mask = if mask == 0 {
+                0
+            } else {
+                match frustum.test_aabb_masked(node.aabb(), mask) {
+                    (FrustumHit::Outside, _) => continue,
+                    (FrustumHit::Inside, _) => 0,
+                    (FrustumHit::Partial, m) => m,
+                }
+            };
+
+            if node.is_leaf() {
+                let start = node.right_or_first;
+                let end = start + node.count;
+                total += node.count as usize;
+                if let Some(last) = out.last_mut() {
+                    if last.1 == start {
+                        last.1 = end;
+                        continue;
+                    }
+                }
+                out.push((start, end));
+            } else {
+                stack[sp] = (node.right_or_first, next_mask);
+                stack[sp + 1] = (idx + 1, next_mask);
+                sp += 2;
+            }
+        }
+        total
+    }
+
     /// Clears `out` and appends primitive indices whose bounds intersect `(center, radius)`.
     pub fn query_sphere(&self, center: Vec3, radius: f32, out: &mut Vec<u32>) {
         out.clear();
@@ -778,5 +826,45 @@ mod tests {
             true
         });
         assert_eq!(order, vec![1, 0]);
+    }
+
+    #[test]
+    fn frustum_ranges_match_query_frustum_in_exact_order() {
+        let mut boxes = Vec::new();
+        for x in -4..=4 {
+            for z in -10..=2 {
+                let p = Vec3::new(x as f32 * 3.0, 0.0, z as f32 * 3.0);
+                boxes.push(Aabb::new(
+                    p - Vec3::new(0.5, 0.5, 0.5),
+                    p + Vec3::new(0.5, 0.5, 0.5),
+                ));
+            }
+        }
+        let bvh = Bvh::build(&boxes);
+        let focal = 180.0 / (30.0_f32.to_radians()).tan();
+        let frustum = Frustum::from_camera(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            640.0,
+            360.0,
+            focal,
+            0.1,
+            Some(25.0),
+        );
+
+        let mut flat = Vec::new();
+        bvh.query_frustum(&frustum, &mut flat);
+
+        let mut ranges = Vec::new();
+        let count = bvh.query_frustum_ranges(&frustum, &mut ranges);
+        assert_eq!(count, flat.len());
+
+        let mut expanded = Vec::with_capacity(count);
+        for (s, e) in ranges {
+            expanded.extend_from_slice(&bvh.prim_indices()[s as usize..e as usize]);
+        }
+        assert_eq!(expanded, flat);
     }
 }

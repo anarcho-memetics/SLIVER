@@ -50,6 +50,10 @@ const CLOSED_DOOR_GRAPH_PENALTY: f32 = 6.0;
 const MAX_REACH_GRAPH_DIST: f32 = 28.0;
 /// Maximum sleeping lights synchronized and woken per frame to prevent spikes when returning.
 const MAX_WAKES_PER_FRAME: usize = 2;
+/// Per-frame time budget (ms) for incremental dynamic point-light lightmap baking.
+const POINT_BAKE_BUDGET_MS: f64 = if cfg!(test) { 10_000.0 } else { 3.0 };
+/// Triangles processed per parallel batch while incrementally baking a dynamic point light.
+const POINT_BAKE_CHUNK_TRIS: usize = 256;
 
 const CARDINAL_DIRS: [Vec3; 6] = [
     Vec3::new(1.0, 0.0, 0.0),
@@ -772,12 +776,38 @@ struct CachedPointLight {
     door_lm_hash: u64,
     door_gi_hash: u64,
     gi_hybrid_valid: bool,
+    baking: bool,
     affected_doors: Vec<usize>,
     tri_deltas: Vec<(u32, [[f32; 3]; 3])>,
     static_lm_deltas: Vec<(u32, [f32; 3])>,
     door_streams: Vec<DoorLuxelStream>,
     door_luxels: Vec<DoorLuxel>,
     gi_hybrid_inject: Vec<(u16, [f32; 3])>,
+}
+
+struct PendingPointBake {
+    light_idx: usize,
+    pl: DynamicPointLight,
+    cands: Vec<u32>,
+    cursor: usize,
+    sweep_boxes: Vec<DoorSweepProbe>,
+    samples: [[f32; 3]; 5],
+    sample_count: usize,
+}
+
+fn build_bake_pool() -> Option<rayon::ThreadPool> {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = avail.saturating_sub(1).clamp(1, 6);
+    if avail <= 1 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|i| format!("sliver-light-{i}"))
+        .build()
+        .ok()
 }
 
 /// Baked lighting state + zero-allocation per-frame dynamic propagation for one scene.
@@ -803,6 +833,8 @@ pub struct SceneLighting {
     point_dirty_tris: Vec<u32>,
     point_flags: Vec<u8>,
     cached_points: Vec<CachedPointLight>,
+    pending_bakes: Vec<PendingPointBake>,
+    bake_pool: Option<rayon::ThreadPool>,
     active_point_lights: Vec<u16>,
     waking_point_lights: Vec<u16>,
     /// Unique `(pos, normal)` vertex index per triangle corner to deduplicate flashlight raycasts.
@@ -1053,6 +1085,8 @@ impl SceneLighting {
             gi,
             door_epoch: 0,
             static_synced: true,
+            pending_bakes: Vec::new(),
+            bake_pool: build_bake_pool(),
         };
         (render_tris, state)
     }
@@ -1382,6 +1416,8 @@ impl SceneLighting {
             gi,
             door_epoch: 0,
             static_synced: true,
+            pending_bakes: Vec::new(),
+            bake_pool: build_bake_pool(),
         })
     }
 
@@ -1483,6 +1519,7 @@ impl SceneLighting {
                 if self.point_lights.is_empty() {
                     self.active_point_lights.clear();
                     self.waking_point_lights.clear();
+                    self.pending_bakes.clear();
                     return;
                 }
                 self.refresh_point_light_states(cam_pos);
@@ -1617,6 +1654,10 @@ impl SceneLighting {
                         gi_updates += 1;
                     }
                 }
+
+                if !self.pending_bakes.is_empty() {
+                    self.step_pending_point_bakes(render_tris, lm_w, lm_h);
+                }
                 return;
             }
 
@@ -1640,7 +1681,8 @@ impl SceneLighting {
                 for idx in start_idx..self.point_lights.len() {
                     let pl = self.point_lights[idx];
                     let base_sig = PointLightBaseSig::from_light(&pl);
-                    let entry = build_cached_point_light_lm(
+                    let (entry, pending) = prepare_point_light_lm_bake(
+                        idx,
                         &pl,
                         base_sig,
                         self.door_epoch,
@@ -1651,68 +1693,20 @@ impl SceneLighting {
                         &self.gi.tri_albedo,
                         &self.graph,
                         &self.gi.node_grid,
-                        lm_w,
-                        lm_h,
                         self.gi_mode == GiMode::Hybrid,
                         &mut self.scratch_cands,
                     );
-                    let lm = self.lightmap.as_mut().unwrap();
-                    for &(idx_u32, rgb) in &entry.static_lm_deltas {
-                        let i = idx_u32 as usize;
-                        self.lm_point_accum[i][0] += rgb[0];
-                        self.lm_point_accum[i][1] += rgb[1];
-                        self.lm_point_accum[i][2] += rgb[2];
-                        if self.lm_point_flags[i] == 0 {
-                            self.lm_point_flags[i] = 1;
-                            self.lm_point_dirty.push(idx_u32);
-                        }
-                        lm.luxels[i] = add_linear_to_packed_luxel(
-                            self.static_luxels[i],
-                            self.lm_point_accum[i],
-                        );
-                    }
-                    for stream in &entry.door_streams {
-                        for dl in &stream.luxels {
-                            if dl.cur_vis <= 1e-4 {
-                                continue;
-                            }
-                            let i = dl.lm_idx as usize;
-                            self.lm_point_accum[i][0] += dl.base_rgb[0] * dl.cur_vis;
-                            self.lm_point_accum[i][1] += dl.base_rgb[1] * dl.cur_vis;
-                            self.lm_point_accum[i][2] += dl.base_rgb[2] * dl.cur_vis;
-                            if self.lm_point_flags[i] == 0 {
-                                self.lm_point_flags[i] = 1;
-                                self.lm_point_dirty.push(dl.lm_idx);
-                            }
-                            lm.luxels[i] = add_linear_to_packed_luxel(
-                                self.static_luxels[i],
-                                self.lm_point_accum[i],
-                            );
-                        }
-                    }
-                    for dl in &entry.door_luxels {
-                        if dl.cur_vis <= 1e-4 {
-                            continue;
-                        }
-                        let i = dl.lm_idx as usize;
-                        self.lm_point_accum[i][0] += dl.base_rgb[0] * dl.cur_vis;
-                        self.lm_point_accum[i][1] += dl.base_rgb[1] * dl.cur_vis;
-                        self.lm_point_accum[i][2] += dl.base_rgb[2] * dl.cur_vis;
-                        if self.lm_point_flags[i] == 0 {
-                            self.lm_point_flags[i] = 1;
-                            self.lm_point_dirty.push(dl.lm_idx);
-                        }
-                        lm.luxels[i] = add_linear_to_packed_luxel(
-                            self.static_luxels[i],
-                            self.lm_point_accum[i],
-                        );
-                    }
                     self.cached_points.push(entry);
+                    if let Some(job) = pending {
+                        self.pending_bakes.push(job);
+                    }
                 }
+                self.step_pending_point_bakes(render_tris, lm_w, lm_h);
                 self.refresh_point_light_states(cam_pos);
                 return;
             }
 
+            self.pending_bakes.clear();
             {
                 let lm = self.lightmap.as_mut().unwrap();
                 for &idx in &self.lm_point_dirty {
@@ -1736,10 +1730,9 @@ impl SceneLighting {
             for idx in 0..self.point_lights.len() {
                 let pl = self.point_lights[idx];
                 let base_sig = PointLightBaseSig::from_light(&pl);
-                if let Some(pos) = old_cached
-                    .iter()
-                    .position(|c| c.door_epoch == self.door_epoch && c.base_sig == base_sig)
-                {
+                if let Some(pos) = old_cached.iter().position(|c| {
+                    !c.baking && c.door_epoch == self.door_epoch && c.base_sig == base_sig
+                }) {
                     let mut reused = old_cached.swap_remove(pos);
                     let new_lm_hash =
                         compute_door_lm_hash(&reused.affected_doors, &self.gi.door_valves);
@@ -1784,7 +1777,8 @@ impl SceneLighting {
                     continue;
                 }
 
-                let entry = build_cached_point_light_lm(
+                let (entry, pending) = prepare_point_light_lm_bake(
+                    idx,
                     &pl,
                     base_sig,
                     self.door_epoch,
@@ -1795,12 +1789,13 @@ impl SceneLighting {
                     &self.gi.tri_albedo,
                     &self.graph,
                     &self.gi.node_grid,
-                    lm_w,
-                    lm_h,
                     self.gi_mode == GiMode::Hybrid,
                     &mut self.scratch_cands,
                 );
                 new_cached.push(entry);
+                if let Some(job) = pending {
+                    self.pending_bakes.push(job);
+                }
             }
 
             for entry in &new_cached {
@@ -1844,14 +1839,19 @@ impl SceneLighting {
                 }
             }
 
-            let lm = self.lightmap.as_mut().unwrap();
-            for &idx in &self.lm_point_dirty {
-                let i = idx as usize;
-                lm.luxels[i] =
-                    add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
+            {
+                let lm = self.lightmap.as_mut().unwrap();
+                for &idx in &self.lm_point_dirty {
+                    let i = idx as usize;
+                    lm.luxels[i] =
+                        add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
+                }
             }
 
             self.cached_points = new_cached;
+            if !self.pending_bakes.is_empty() {
+                self.step_pending_point_bakes(render_tris, lm_w, lm_h);
+            }
             self.refresh_point_light_states(cam_pos);
             return;
         }
@@ -1997,6 +1997,7 @@ impl SceneLighting {
                 door_lm_hash,
                 door_gi_hash: 0,
                 gi_hybrid_valid: false,
+                baking: false,
                 affected_doors,
                 tri_deltas: deltas,
                 static_lm_deltas: Vec::new(),
@@ -2052,6 +2053,122 @@ impl SceneLighting {
 
         self.cached_points = new_cached;
         self.refresh_point_light_states(cam_pos);
+    }
+
+    /// Advances queued dynamic point-light lightmap bakes within `POINT_BAKE_BUDGET_MS`.
+    fn step_pending_point_bakes(&mut self, render_tris: &[Tri], lm_w: usize, lm_h: usize) {
+        let start = std::time::Instant::now();
+        let budget = std::time::Duration::from_secs_f64(POINT_BAKE_BUDGET_MS * 1e-3);
+
+        while !self.pending_bakes.is_empty() {
+            let (light_idx, pl, static_batch, single_batch, multi_batch, done) = {
+                let job = &mut self.pending_bakes[0];
+                let end = (job.cursor + POINT_BAKE_CHUNK_TRIS).min(job.cands.len());
+                let slice = &job.cands[job.cursor..end];
+                let (s_deltas, d1_deltas, dm_deltas) = bake_point_light_lm_chunk(
+                    &job.pl,
+                    render_tris,
+                    slice,
+                    &self.bvh,
+                    &job.sweep_boxes,
+                    &job.samples[..job.sample_count],
+                    lm_w,
+                    lm_h,
+                    self.bake_pool.as_ref(),
+                );
+                job.cursor = end;
+                (
+                    job.light_idx,
+                    job.pl,
+                    s_deltas,
+                    d1_deltas,
+                    dm_deltas,
+                    job.cursor >= job.cands.len(),
+                )
+            };
+
+            let lm = self.lightmap.as_mut().unwrap();
+            let entry = &mut self.cached_points[light_idx];
+
+            entry.static_lm_deltas.reserve(static_batch.len());
+            for (idx_u32, rgb) in static_batch {
+                entry.static_lm_deltas.push((idx_u32, rgb));
+                let i = idx_u32 as usize;
+                self.lm_point_accum[i][0] += rgb[0];
+                self.lm_point_accum[i][1] += rgb[1];
+                self.lm_point_accum[i][2] += rgb[2];
+                if self.lm_point_flags[i] == 0 {
+                    self.lm_point_flags[i] = 1;
+                    self.lm_point_dirty.push(idx_u32);
+                }
+                lm.luxels[i] =
+                    add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
+            }
+
+            for (vi, mut dl) in single_batch {
+                if let Some(stream) = entry.door_streams.iter_mut().find(|s| s.valve_idx == vi) {
+                    let vis = eval_door_luxel_1d(&self.gi.door_valves[vi], dl.hit_h);
+                    dl.cur_vis = vis;
+                    if vis > 1e-4 {
+                        let i = dl.lm_idx as usize;
+                        self.lm_point_accum[i][0] += dl.base_rgb[0] * vis;
+                        self.lm_point_accum[i][1] += dl.base_rgb[1] * vis;
+                        self.lm_point_accum[i][2] += dl.base_rgb[2] * vis;
+                        if self.lm_point_flags[i] == 0 {
+                            self.lm_point_flags[i] = 1;
+                            self.lm_point_dirty.push(dl.lm_idx);
+                        }
+                        lm.luxels[i] = add_linear_to_packed_luxel(
+                            self.static_luxels[i],
+                            self.lm_point_accum[i],
+                        );
+                    }
+                    stream.luxels.push(dl);
+                }
+            }
+
+            entry.door_luxels.reserve(multi_batch.len());
+            for mut dl in multi_batch {
+                let vis = door_valves_luxel_vis(
+                    &entry.affected_doors,
+                    &self.gi.door_valves,
+                    pl.pos,
+                    dl.pos,
+                );
+                dl.cur_vis = vis;
+                if vis > 1e-4 {
+                    let i = dl.lm_idx as usize;
+                    self.lm_point_accum[i][0] += dl.base_rgb[0] * vis;
+                    self.lm_point_accum[i][1] += dl.base_rgb[1] * vis;
+                    self.lm_point_accum[i][2] += dl.base_rgb[2] * vis;
+                    if self.lm_point_flags[i] == 0 {
+                        self.lm_point_flags[i] = 1;
+                        self.lm_point_dirty.push(dl.lm_idx);
+                    }
+                    lm.luxels[i] =
+                        add_linear_to_packed_luxel(self.static_luxels[i], self.lm_point_accum[i]);
+                }
+                entry.door_luxels.push(dl);
+            }
+
+            if done {
+                entry.door_streams.retain(|s| !s.luxels.is_empty());
+                for stream in &mut entry.door_streams {
+                    stream
+                        .luxels
+                        .sort_unstable_by(|a, b| a.hit_h.total_cmp(&b.hit_h));
+                    if let Some(valve) = self.gi.door_valves.get(stream.valve_idx) {
+                        stream.last_open_t = valve.open_t;
+                    }
+                }
+                entry.baking = false;
+                self.pending_bakes.remove(0);
+            }
+
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
     }
 
     fn compute_gi_static_hash(&self) -> u64 {
@@ -4224,7 +4341,11 @@ fn sync_cached_point_light_doors(
         if (valve.open_t - stream.last_open_t).abs() <= 1e-6 {
             continue;
         }
-        let (lo, hi) = door_stream_active_range(&stream.luxels, valve, stream.last_open_t);
+        let (lo, hi) = if c.baking {
+            (0, stream.luxels.len())
+        } else {
+            door_stream_active_range(&stream.luxels, valve, stream.last_open_t)
+        };
         for dl in &mut stream.luxels[lo..hi] {
             let new_vis = eval_door_luxel_1d(valve, dl.hit_h);
             let dv = new_vis - dl.cur_vis;
@@ -4284,7 +4405,8 @@ fn sync_cached_point_light_doors(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_cached_point_light_lm(
+fn prepare_point_light_lm_bake(
+    light_idx: usize,
     pl: &DynamicPointLight,
     base_sig: PointLightBaseSig,
     door_epoch: u32,
@@ -4295,11 +4417,9 @@ fn build_cached_point_light_lm(
     tri_albedo: &[[f32; 3]],
     graph: &LightGraph,
     node_grid: &NodeGrid,
-    lm_w: usize,
-    lm_h: usize,
     compute_hybrid_gi: bool,
     scratch_cands: &mut Vec<u32>,
-) -> CachedPointLight {
+) -> (CachedPointLight, Option<PendingPointBake>) {
     let mut affected_doors = Vec::new();
     let mut sweep_boxes = Vec::new();
     for (vi, valve) in valves.iter().enumerate() {
@@ -4316,45 +4436,54 @@ fn build_cached_point_light_lm(
     let door_lm_hash = compute_door_lm_hash(&affected_doors, valves);
     let door_gi_hash = compute_door_gi_hash(&affected_doors, valves);
 
-    let (static_lm_deltas, single_door_luxels, mut door_luxels) =
-        if pl.range > 0.0 && pl.intensity > 1e-4 {
-            world_bvh.query_sphere(pl.pos, pl.range + 0.5, scratch_cands);
-            bake_point_light_lm_deltas(
-                pl,
-                render_tris,
-                scratch_cands,
-                bvh,
-                &sweep_boxes,
-                lm_w,
-                lm_h,
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
-    let mut door_streams: Vec<DoorLuxelStream> = affected_doors
-        .iter()
-        .map(|&vi| DoorLuxelStream {
-            valve_idx: vi,
-            last_open_t: valves[vi].open_t,
-            luxels: Vec::new(),
-        })
-        .collect();
-    for (vi, mut dl) in single_door_luxels {
-        if let Some(stream) = door_streams.iter_mut().find(|s| s.valve_idx == vi) {
-            dl.cur_vis = eval_door_luxel_1d(&valves[vi], dl.hit_h);
-            stream.luxels.push(dl);
+    let pending = if pl.range > 0.0 && pl.intensity > 1e-4 {
+        world_bvh.query_sphere(pl.pos, pl.range + 0.5, scratch_cands);
+        let mut sorted: Vec<(f32, u32)> = Vec::with_capacity(scratch_cands.len());
+        for &idx_u32 in scratch_cands.iter() {
+            let tri = &render_tris[idx_u32 as usize];
+            if tri.tex_id == SKY_TEX || tri.lm_uv[0][0] < 0.0 {
+                continue;
+            }
+            let raw_n = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0);
+            if raw_n.dot(pl.pos - tri.p0) <= 0.0 {
+                continue;
+            }
+            let c = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
+            let d = c - pl.pos;
+            sorted.push((d.dot(d), idx_u32));
         }
-    }
-    door_streams.retain(|s| !s.luxels.is_empty());
-    for stream in &mut door_streams {
-        stream
-            .luxels
-            .sort_unstable_by(|a, b| a.hit_h.total_cmp(&b.hit_h));
-    }
-    for dl in &mut door_luxels {
-        dl.cur_vis = door_valves_luxel_vis(&affected_doors, valves, pl.pos, dl.pos);
-    }
+        sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let cands: Vec<u32> = sorted.into_iter().map(|(_, i)| i).collect();
+        if cands.is_empty() {
+            None
+        } else {
+            let (samples, sample_count) = build_point_light_samples(pl.pos, bvh);
+            Some(PendingPointBake {
+                light_idx,
+                pl: *pl,
+                cands,
+                cursor: 0,
+                sweep_boxes,
+                samples,
+                sample_count,
+            })
+        }
+    } else {
+        None
+    };
+
+    let door_streams: Vec<DoorLuxelStream> = if pending.is_some() {
+        affected_doors
+            .iter()
+            .map(|&vi| DoorLuxelStream {
+                valve_idx: vi,
+                last_open_t: valves[vi].open_t,
+                luxels: Vec::new(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let gi_hybrid_inject = if compute_hybrid_gi {
         sample_point_light_hybrid_bounce(
@@ -4374,7 +4503,7 @@ fn build_cached_point_light_lm(
     let anchor_node = node_grid
         .query_nearest(graph, pl.pos, 4.5)
         .map(|(nid, _)| nid);
-    CachedPointLight {
+    let entry = CachedPointLight {
         base_sig,
         anchor_node,
         activity: PointLightActivity::Active,
@@ -4382,13 +4511,15 @@ fn build_cached_point_light_lm(
         door_lm_hash,
         door_gi_hash,
         gi_hybrid_valid: compute_hybrid_gi,
+        baking: pending.is_some(),
         affected_doors,
         tri_deltas: Vec::new(),
-        static_lm_deltas,
+        static_lm_deltas: Vec::new(),
         door_streams,
-        door_luxels,
+        door_luxels: Vec::new(),
         gi_hybrid_inject,
-    }
+    };
+    (entry, pending)
 }
 
 /// Slab test for segment `a -> b` against an axis-aligned box `[min, max]`.
@@ -5180,25 +5311,21 @@ type PointLightLmBake = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn bake_point_light_lm_deltas(
+fn bake_point_light_lm_chunk(
     pl: &DynamicPointLight,
     render_tris: &[Tri],
     cands: &[u32],
     bvh: &Bvh,
     sweep_boxes: &[DoorSweepProbe],
+    sample_slice: &[[f32; 3]],
     lm_w: usize,
     lm_h: usize,
+    pool: Option<&rayon::ThreadPool>,
 ) -> PointLightLmBake {
     if cands.is_empty() || pl.range <= 0.0 || pl.intensity <= 1e-4 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let (samples, sample_count) = build_point_light_samples(pl.pos, bvh);
-    let sample_slice = &samples[..sample_count];
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
-    if num_threads <= 1 || cands.len() < 16 {
+    let Some(pool) = pool.filter(|_| cands.len() >= 16) else {
         let mut scratch = PointLmScratch::default();
         let mut static_out = Vec::new();
         let mut single_out = Vec::new();
@@ -5219,24 +5346,26 @@ fn bake_point_light_lm_deltas(
             );
         }
         return (static_out, single_out, multi_out);
-    }
+    };
 
+    let workers = pool.current_num_threads() + 1;
+    let mut locals: Vec<PointLightLmBake> = (0..workers)
+        .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+        .collect();
     let next_idx = AtomicUsize::new(0);
     let next_ref = &next_idx;
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(num_threads);
-        for _ in 0..num_threads {
-            handles.push(s.spawn(move || {
+
+    pool.in_place_scope(|s| {
+        let (main_out, worker_outs) = locals.split_first_mut().unwrap();
+        for out in worker_outs.iter_mut() {
+            s.spawn(move |_| {
                 let mut scratch = PointLmScratch::default();
-                let mut local_static = Vec::new();
-                let mut local_single = Vec::new();
-                let mut local_multi = Vec::new();
                 loop {
-                    let start = next_ref.fetch_add(32, Ordering::Relaxed);
+                    let start = next_ref.fetch_add(16, Ordering::Relaxed);
                     if start >= cands.len() {
                         break;
                     }
-                    let end = (start + 32).min(cands.len());
+                    let end = (start + 16).min(cands.len());
                     for &idx_u32 in &cands[start..end] {
                         bake_point_light_lm_tri(
                             pl,
@@ -5247,26 +5376,49 @@ fn bake_point_light_lm_deltas(
                             lm_w,
                             lm_h,
                             &mut scratch,
-                            &mut local_static,
-                            &mut local_single,
-                            &mut local_multi,
+                            &mut out.0,
+                            &mut out.1,
+                            &mut out.2,
                         );
                     }
                 }
-                (local_static, local_single, local_multi)
-            }));
+            });
         }
-        let mut static_out = Vec::new();
-        let mut single_out = Vec::new();
-        let mut multi_out = Vec::new();
-        for h in handles {
-            let (ls, l1, lm) = h.join().unwrap();
-            static_out.extend(ls);
-            single_out.extend(l1);
-            multi_out.extend(lm);
+
+        let mut scratch = PointLmScratch::default();
+        loop {
+            let start = next_ref.fetch_add(16, Ordering::Relaxed);
+            if start >= cands.len() {
+                break;
+            }
+            let end = (start + 16).min(cands.len());
+            for &idx_u32 in &cands[start..end] {
+                bake_point_light_lm_tri(
+                    pl,
+                    &render_tris[idx_u32 as usize],
+                    bvh,
+                    sweep_boxes,
+                    sample_slice,
+                    lm_w,
+                    lm_h,
+                    &mut scratch,
+                    &mut main_out.0,
+                    &mut main_out.1,
+                    &mut main_out.2,
+                );
+            }
         }
-        (static_out, single_out, multi_out)
-    })
+    });
+
+    let mut static_out = Vec::new();
+    let mut single_out = Vec::new();
+    let mut multi_out = Vec::new();
+    for (ls, l1, lm) in locals {
+        static_out.extend(ls);
+        single_out.extend(l1);
+        multi_out.extend(lm);
+    }
+    (static_out, single_out, multi_out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5299,22 +5451,6 @@ fn bake_point_light_lm_tri(
     if plane_dist <= 0.0 || plane_dist >= pl.range {
         return;
     }
-    let Some(chart) = reconstruct_tri_chart(tri, n, lm_w, lm_h) else {
-        return;
-    };
-    let cw = chart.lx1 - chart.lx0 + 1;
-    let ch = chart.ly1 - chart.ly0 + 1;
-    let nv = [n.x, n.y, n.z];
-    let pl_range_sq = pl.range * pl.range;
-    let max_extrap = (chart.step_u * chart.step_u + chart.step_v * chart.step_v)
-        .sqrt()
-        .max(0.15)
-        * 1.05;
-    let max_extrap_sq = max_extrap * max_extrap;
-    let raw_range = pl.range + max_extrap;
-    let raw_range_sq = raw_range * raw_range;
-    let pd_hi = plane_dist + 1e-4;
-
     let tmin = Vec3::new(
         tri.p0.x.min(tri.p1.x).min(tri.p2.x),
         tri.p0.y.min(tri.p1.y).min(tri.p2.y),
@@ -5331,6 +5467,7 @@ fn bake_point_light_lm_tri(
     if d_tri_min >= pl.range {
         return;
     }
+    let pd_hi = plane_dist + 1e-4;
     let lin_tri = 1.0 - d_tri_min / pl.range;
     let ndl_tri = if d_tri_min > 1e-4 {
         (pd_hi / d_tri_min).min(1.0)
@@ -5340,6 +5477,21 @@ fn bake_point_light_lm_tri(
     if pl.intensity * (lin_tri * lin_tri) * ndl_tri <= MIN_STRENGTH {
         return;
     }
+
+    let Some(chart) = reconstruct_tri_chart(tri, n, lm_w, lm_h) else {
+        return;
+    };
+    let cw = chart.lx1 - chart.lx0 + 1;
+    let ch = chart.ly1 - chart.ly0 + 1;
+    let nv = [n.x, n.y, n.z];
+    let pl_range_sq = pl.range * pl.range;
+    let max_extrap = (chart.step_u * chart.step_u + chart.step_v * chart.step_v)
+        .sqrt()
+        .max(0.15)
+        * 1.05;
+    let max_extrap_sq = max_extrap * max_extrap;
+    let raw_range = pl.range + max_extrap;
+    let raw_range_sq = raw_range * raw_range;
 
     let r_plane = (raw_range_sq - plane_dist * plane_dist).max(0.0).sqrt();
     let u_pl = pl.pos.x * chart.t_axis[0] + pl.pos.y * chart.t_axis[1] + pl.pos.z * chart.t_axis[2];
