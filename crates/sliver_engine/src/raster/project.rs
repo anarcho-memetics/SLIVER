@@ -635,10 +635,15 @@ pub(super) fn bin_in_depth_order<const EXACT_SORT: bool>(
 
     let use_radix = !EXACT_SORT && tris.len() >= 512 && bins.len() <= 256;
     if use_radix {
+        let mut counts0 = [0u32; 256];
+        let mut counts1 = [0u32; 256];
+        order.reserve(tris.len());
         for (i, t) in tris.iter().enumerate() {
             let b0 = (t.min_y as usize / STRIP_ROWS) as u64;
             let b1 = (t.max_y as usize / STRIP_ROWS) as u64;
             let top16 = u64::from(key(t) >> 16);
+            counts0[(top16 & 0xFF) as usize] += 1;
+            counts1[(top16 >> 8) as usize] += 1;
             order.push((top16 << 48) | (b0 << 40) | (b1 << 32) | i as u64);
             if let Some(b) = bounds_out.as_deref_mut() {
                 b.push(TriBounds {
@@ -653,15 +658,11 @@ pub(super) fn bin_in_depth_order<const EXACT_SORT: bool>(
 
         order_tmp.resize(order.len(), 0);
         // 2-pass 8-bit radix sort on top 16 bits of depth key (exponent + 8 mantissa bits).
-        let mut counts = [0u32; 256];
-        for &e in order.iter() {
-            counts[((e >> 48) & 0xFF) as usize] += 1;
-        }
         let mut offsets = [0usize; 256];
         let mut sum = 0usize;
         for i in 0..256 {
             offsets[i] = sum;
-            sum += counts[i] as usize;
+            sum += counts0[i] as usize;
         }
         for &e in order.iter() {
             let b = ((e >> 48) & 0xFF) as usize;
@@ -670,14 +671,10 @@ pub(super) fn bin_in_depth_order<const EXACT_SORT: bool>(
             offsets[b] = dst + 1;
         }
 
-        counts.fill(0);
-        for &e in order_tmp.iter() {
-            counts[(e >> 56) as usize] += 1;
-        }
         sum = 0;
         for i in 0..256 {
             offsets[i] = sum;
-            sum += counts[i] as usize;
+            sum += counts1[i] as usize;
         }
         for &e in order_tmp.iter() {
             let b = (e >> 56) as usize;
@@ -763,6 +760,16 @@ pub(super) fn project_screen_geom(
     let max_y = ((max_yf - 0.5).floor() as usize).min(ctx.height - 1);
     if min_x > max_x || min_y > max_y {
         return None;
+    }
+    if min_x == max_x && min_y == max_y {
+        let px = min_x as f32 + 0.5;
+        let py = min_y as f32 + 0.5;
+        if edge(sx1, sy1, sx2, sy2, px, py) < -1e-5
+            || edge(sx2, sy2, sx0, sy0, px, py) < -1e-5
+            || edge(sx0, sy0, sx1, sy1, px, py) < -1e-5
+        {
+            return None;
+        }
     }
 
     Some(ScreenGeom {

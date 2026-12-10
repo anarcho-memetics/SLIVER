@@ -254,10 +254,7 @@ fn blit_to_window(win: &NativeWindow, src: &[u32], src_w: usize, src_h: usize) {
                 let d_row = &mut dst[y * stride..y * stride + copy_w];
                 for (d, &px) in d_row.iter_mut().zip(s_row.iter()) {
                     // Engine outputs 0x00RRGGBB; Android RGBX_8888 (little-endian) expects 0xFFBBGGRR.
-                    *d = 0xFF00_0000
-                        | ((px & 0x0000_00FF) << 16)
-                        | (px & 0x0000_FF00)
-                        | ((px & 0x00FF_0000) >> 16);
+                    *d = (px.swap_bytes() >> 8) | 0xFF00_0000;
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! Part of the rasterizer (see `mod.rs`).
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 impl Framebuffer {
     #[allow(clippy::too_many_arguments)]
@@ -221,7 +222,9 @@ impl Framebuffer {
             && cand_count >= 512
             && let Some(pool) = self.pool.as_ref()
         {
-            let chunk_size = cand_count.div_ceil(workers);
+            const P1_BATCH: usize = 256;
+            let next_item = AtomicUsize::new(0);
+            let next_ref = &next_item;
             let vis_slice = (active_cache.is_none() && bvh.is_some())
                 .then_some(self.visible_indices.as_slice());
             let ranges_slice = active_cache.map(|_| self.visible_ranges.as_slice());
@@ -234,23 +237,26 @@ impl Framebuffer {
             let p1_ref = &p1;
 
             pool.in_place_scope(|s| {
-                for (w_idx, (flags, w)) in worker_flags[..workers - 1]
+                for (flags, w) in worker_flags[..workers - 1]
                     .iter_mut()
                     .zip(scratch.iter_mut())
-                    .enumerate()
                 {
-                    let start = (w_idx + 1) * chunk_size;
-                    let end = (start + chunk_size).min(cand_count);
                     w.proj.clear();
                     w.trans.clear();
                     w.gouraud.clear();
                     w.trans_gouraud.clear();
-                    if start < end {
-                        s.spawn(move |_| {
-                            let mut w_sky = false;
-                            let mut w_lit = false;
-                            if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
-                                for_each_slot_slice(ranges, start, end - start, |a, b| {
+                    s.spawn(move |_| {
+                        let mut w_sky = false;
+                        let mut w_lit = false;
+                        if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
+                            let mut cursor = RangeCursor::new(ranges);
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let take = P1_BATCH.min(cand_count - start);
+                                cursor.for_each_next(start, take, |a, b| {
                                     for slot in a..b {
                                         process_cached_tri_into(
                                             slot,
@@ -266,7 +272,14 @@ impl Framebuffer {
                                         );
                                     }
                                 });
-                            } else if let Some(vis) = vis_slice {
+                            }
+                        } else if let Some(vis) = vis_slice {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
                                 for &idx in &vis[start..end] {
                                     process_tri_into(
                                         idx as usize,
@@ -280,7 +293,14 @@ impl Framebuffer {
                                         &mut w_lit,
                                     );
                                 }
-                            } else {
+                            }
+                        } else {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
                                 for (idx, tri) in tris[start..end].iter().enumerate() {
                                     process_tri_into(
                                         start + idx,
@@ -295,19 +315,47 @@ impl Framebuffer {
                                     );
                                 }
                             }
-                            *flags = (w_sky, w_lit);
-                        });
-                    }
+                        }
+                        *flags = (w_sky, w_lit);
+                    });
                 }
 
-                let main_end = chunk_size.min(cand_count);
                 if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
-                    for_each_slot_slice(ranges, 0, main_end, |a, b| {
-                        for slot in a..b {
-                            process_cached_tri_into(
-                                slot,
-                                cache,
-                                tris,
+                    let mut cursor = RangeCursor::new(ranges);
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let take = P1_BATCH.min(cand_count - start);
+                        cursor.for_each_next(start, take, |a, b| {
+                            for slot in a..b {
+                                process_cached_tri_into(
+                                    slot,
+                                    cache,
+                                    tris,
+                                    p1_ref,
+                                    projected_main,
+                                    trans_main,
+                                    gouraud_main,
+                                    trans_gouraud_main,
+                                    &mut has_sky,
+                                    &mut any_lit,
+                                );
+                            }
+                        });
+                    }
+                } else if let Some(vis) = vis_slice {
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for &idx in &vis[start..end] {
+                            process_tri_into(
+                                idx as usize,
+                                &tris[idx as usize],
                                 p1_ref,
                                 projected_main,
                                 trans_main,
@@ -317,34 +365,27 @@ impl Framebuffer {
                                 &mut any_lit,
                             );
                         }
-                    });
-                } else if let Some(vis) = vis_slice {
-                    for &idx in &vis[..main_end] {
-                        process_tri_into(
-                            idx as usize,
-                            &tris[idx as usize],
-                            p1_ref,
-                            projected_main,
-                            trans_main,
-                            gouraud_main,
-                            trans_gouraud_main,
-                            &mut has_sky,
-                            &mut any_lit,
-                        );
                     }
                 } else {
-                    for (idx, tri) in tris[..main_end].iter().enumerate() {
-                        process_tri_into(
-                            idx,
-                            tri,
-                            p1_ref,
-                            projected_main,
-                            trans_main,
-                            gouraud_main,
-                            trans_gouraud_main,
-                            &mut has_sky,
-                            &mut any_lit,
-                        );
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for (idx, tri) in tris[start..end].iter().enumerate() {
+                            process_tri_into(
+                                start + idx,
+                                tri,
+                                p1_ref,
+                                projected_main,
+                                trans_main,
+                                gouraud_main,
+                                trans_gouraud_main,
+                                &mut has_sky,
+                                &mut any_lit,
+                            );
+                        }
                     }
                 }
             });
@@ -694,26 +735,53 @@ pub(super) struct Phase1Ctx<'a> {
     pub(super) pl_count: usize,
 }
 
-#[inline]
-pub(super) fn for_each_slot_slice(
-    ranges: &[(u32, u32)],
-    mut skip: usize,
-    mut take: usize,
-    mut f: impl FnMut(usize, usize),
-) {
-    for &(s, e) in ranges {
-        if take == 0 {
-            break;
+struct RangeCursor<'a> {
+    ranges: &'a [(u32, u32)],
+    r_idx: usize,
+    r_off: usize,
+    pos: usize,
+}
+
+impl<'a> RangeCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(u32, u32)]) -> Self {
+        Self {
+            ranges,
+            r_idx: 0,
+            r_off: 0,
+            pos: 0,
         }
-        let len = (e - s) as usize;
-        if skip >= len {
-            skip -= len;
-            continue;
+    }
+
+    #[inline]
+    fn for_each_next(&mut self, start: usize, mut take: usize, mut f: impl FnMut(usize, usize)) {
+        let mut skip = start - self.pos;
+        while self.r_idx < self.ranges.len() && skip > 0 {
+            let (s, e) = self.ranges[self.r_idx];
+            let rem = (e - s) as usize - self.r_off;
+            if skip >= rem {
+                skip -= rem;
+                self.r_idx += 1;
+                self.r_off = 0;
+            } else {
+                self.r_off += skip;
+                skip = 0;
+            }
         }
-        let a = s as usize + skip;
-        let n = (len - skip).min(take);
-        f(a, a + n);
-        skip = 0;
-        take -= n;
+        self.pos = start;
+        while self.r_idx < self.ranges.len() && take > 0 {
+            let (s, e) = self.ranges[self.r_idx];
+            let rem = (e - s) as usize - self.r_off;
+            let n = rem.min(take);
+            let a = s as usize + self.r_off;
+            f(a, a + n);
+            self.r_off += n;
+            self.pos += n;
+            take -= n;
+            if self.r_off == (e - s) as usize {
+                self.r_idx += 1;
+                self.r_off = 0;
+            }
+        }
     }
 }

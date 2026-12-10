@@ -65,17 +65,30 @@ impl BandHiZ {
         let ty0 = ly0 >> HIZ_SHIFT;
         let ty1 = ly1 >> HIZ_SHIFT;
 
+        let mut has_dirty = false;
         for ty in ty0..=ty1 {
             let row_off = ty * self.tiles_x;
             for tx in tx0..=tx1 {
                 let tidx = row_off + tx;
                 if tri_max_iz > self.min_iz[tidx] {
-                    if self.dirty[tidx] != 0 {
-                        self.recompute_tile(inv_z, width, band_rows, tx, ty, tidx);
-                        if tri_max_iz > self.min_iz[tidx] {
-                            return false;
-                        }
-                    } else {
+                    if self.dirty[tidx] == 0 {
+                        return false;
+                    }
+                    has_dirty = true;
+                }
+            }
+        }
+        if !has_dirty {
+            return true;
+        }
+
+        for ty in ty0..=ty1 {
+            let row_off = ty * self.tiles_x;
+            for tx in tx0..=tx1 {
+                let tidx = row_off + tx;
+                if tri_max_iz > self.min_iz[tidx] && self.dirty[tidx] != 0 {
+                    self.recompute_tile(inv_z, width, band_rows, tx, ty, tidx);
+                    if tri_max_iz > self.min_iz[tidx] {
                         return false;
                     }
                 }
