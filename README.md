@@ -44,7 +44,7 @@ Modules of `sliver_engine`:
 
 Requires Rust 1.88 or newer (edition 2024; the code uses let-chains). Developed with Rust 1.97.
 
-On x86_64, `.cargo/config.toml` builds for AVX2 CPUs (Intel Haswell / AMD Zen or newer), which is about 10-12% faster per frame. To build for older CPUs, delete that file or set `RUSTFLAGS="-C target-cpu=x86-64"`.
+Builds target generic x86_64 by default, so they run on any CPU (verified on an Intel Celeron N3060 netbook). To tune for your own machine, set `RUSTFLAGS` before building: `RUSTFLAGS="-C target-cpu=native" cargo build --release` (PowerShell: `$env:RUSTFLAGS="-C target-cpu=native"`). Do not distribute binaries built that way.
 
 ```powershell
 # Run the tests
