@@ -14,8 +14,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const W: usize = 1024;
-const H: usize = 768;
+const W: usize = 2732;
+const H: usize = 1536;
 const MOUSE_SENS: f32 = 0.0035;
 
 struct DisplayState {
@@ -434,6 +434,23 @@ fn blit_framebuffer(
     // 1:1 fast path: direct memcpy into SHM surface
     if dst_w == src_w && dst_h == src_h && dst.len() == src.len() {
         dst.copy_from_slice(src);
+        return;
+    }
+    
+    // 2x fast path: duplicates each pixel horizontally and copies the whole vertical row
+    if dst_w == src_w * 2 && dst_h == src_h * 2 {
+        for (sy, dst_pair) in dst[..dst_w * dst_h]
+            .chunks_exact_mut(dst_w * 2)
+            .enumerate()
+        {
+            let (row0, row1) = dst_pair.split_at_mut(dst_w);
+            let src_row = &src[sy * src_w..(sy + 1) * src_w];
+            for (&px, out2) in src_row.iter().zip(row0.chunks_exact_mut(2)) {
+                out2[0] = px;
+                out2[1] = px;
+            }
+            row1.copy_from_slice(row0);
+        }
         return;
     }
 

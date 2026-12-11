@@ -353,6 +353,7 @@ impl SceneLighting {
                 if self.lm_point_accum.is_empty() {
                     self.alloc_point_accum();
                 }
+                let prep_start = std::time::Instant::now();
                 let start_idx = self.cached_points.len();
                 for idx in start_idx..self.point_lights.len() {
                     let pl = self.point_lights[idx];
@@ -377,7 +378,9 @@ impl SceneLighting {
                         self.pending_bakes.push(job);
                     }
                 }
-                self.step_pending_point_bakes(render_tris, lm_w, lm_h);
+                if prep_start.elapsed().as_secs_f64() * 1e3 < self.point_bake_budget_ms {
+                    self.step_pending_point_bakes(render_tris, lm_w, lm_h);
+                }
                 self.refresh_point_light_states(cam_pos);
                 return;
             }
@@ -758,13 +761,15 @@ impl SceneLighting {
     ) {
         let start = std::time::Instant::now();
         let budget = std::time::Duration::from_secs_f64(self.point_bake_budget_ms * 1e-3);
+        let mut chunk_tris = POINT_BAKE_CHUNK_TRIS.min(16);
 
         while !self.pending_bakes.is_empty() {
             let chunk_start = std::time::Instant::now();
-            let (light_idx, pl, static_batch, single_batch, multi_batch, done) = {
+            let (light_idx, pl, static_batch, single_batch, multi_batch, processed, done) = {
                 let job = &mut self.pending_bakes[0];
-                let end = (job.cursor + POINT_BAKE_CHUNK_TRIS).min(job.cands.len());
+                let end = (job.cursor + chunk_tris).min(job.cands.len());
                 let slice = &job.cands[job.cursor..end];
+                let processed = slice.len();
                 let (s_deltas, d1_deltas, dm_deltas) = bake_point_light_lm_chunk(
                     &job.pl,
                     render_tris,
@@ -783,6 +788,7 @@ impl SceneLighting {
                     s_deltas,
                     d1_deltas,
                     dm_deltas,
+                    processed,
                     job.cursor >= job.cands.len(),
                 )
             };
@@ -865,12 +871,21 @@ impl SceneLighting {
                 self.pending_bakes.remove(0);
             }
 
-            // Always finish at least one chunk (progress guarantee); then stop before starting
-            // a chunk that would be expected to overrun the budget.
+            // Always finish at least one chunk (progress guarantee); then adapt the next chunk
+            // size to the remaining budget so fast CPUs ramp up and slow CPUs avoid spikes.
             let last_chunk = chunk_start.elapsed();
-            if start.elapsed() + last_chunk >= budget {
+            let elapsed = start.elapsed();
+            if elapsed >= budget {
                 break;
             }
+            let remaining = budget - elapsed;
+            let est_next = ((processed.max(1) as f64)
+                * ((remaining.as_secs_f64() * 0.85) / last_chunk.as_secs_f64().max(1e-6)))
+                as usize;
+            if est_next < 16 {
+                break;
+            }
+            chunk_tris = est_next.min(chunk_tris * 2).min(POINT_BAKE_CHUNK_TRIS);
         }
     }
 }

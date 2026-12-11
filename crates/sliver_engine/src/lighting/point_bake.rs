@@ -374,10 +374,15 @@ fn ring_coverage(
         return 1.0;
     }
     let dir = [sample0[0] - ro[0], sample0[1] - ro[1], sample0[2] - ro[2]];
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    match bvh.closest_hit(ro, dir, 1e-4, 1.0 - 1e-4) {
-        Some(t) if t * len >= EXTRAP_WALL_DIST => 0.0,
-        _ => f32::NAN,
+    let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    if len_sq <= EXTRAP_WALL_DIST * EXTRAP_WALL_DIST {
+        return f32::NAN;
+    }
+    let t_wall = EXTRAP_WALL_DIST / len_sq.sqrt();
+    if bvh.any_hit(ro, dir, 1e-4, t_wall) {
+        f32::NAN
+    } else {
+        0.0
     }
 }
 
@@ -468,11 +473,11 @@ pub(super) fn bake_point_light_lm_chunk(
             s.spawn(move |_| {
                 let mut scratch = PointLmScratch::default();
                 loop {
-                    let start = next_ref.fetch_add(16, Ordering::Relaxed);
+                    let start = next_ref.fetch_add(4, Ordering::Relaxed);
                     if start >= cands.len() {
                         break;
                     }
-                    let end = (start + 16).min(cands.len());
+                    let end = (start + 4).min(cands.len());
                     for &idx_u32 in &cands[start..end] {
                         bake_point_light_lm_tri(
                             pl,
@@ -494,11 +499,11 @@ pub(super) fn bake_point_light_lm_chunk(
 
         let mut scratch = PointLmScratch::default();
         loop {
-            let start = next_ref.fetch_add(16, Ordering::Relaxed);
+            let start = next_ref.fetch_add(4, Ordering::Relaxed);
             if start >= cands.len() {
                 break;
             }
-            let end = (start + 16).min(cands.len());
+            let end = (start + 4).min(cands.len());
             for &idx_u32 in &cands[start..end] {
                 bake_point_light_lm_tri(
                     pl,
@@ -753,6 +758,26 @@ pub(super) fn bake_point_light_lm_tri(
                     chart.t_axis[1] * u + chart.b_axis[1] * v + nv[1] * chart.plane_d,
                     chart.t_axis[2] * u + chart.b_axis[2] * v + nv[2] * chart.plane_d,
                 ];
+                // Skip margin BVH rays when neither `pe` nor `sample_p` can pass range/strength.
+                let d2_pe = (pl.pos.x - pe[0]).powi(2)
+                    + (pl.pos.y - pe[1]).powi(2)
+                    + (pl.pos.z - pe[2]).powi(2);
+                let d2_safe = (pl.pos.x - sample_p[0]).powi(2)
+                    + (pl.pos.y - sample_p[1]).powi(2)
+                    + (pl.pos.z - sample_p[2]).powi(2);
+                let d2_min = d2_pe.min(d2_safe);
+                if d2_min >= pl_range_sq {
+                    continue;
+                }
+                if d2_min > 1e-8 {
+                    let d_min = d2_min.sqrt();
+                    let lin_max = (1.0 - d_min / pl.range).clamp(0.0, 1.0);
+                    let ndl_max = (plane_dist / d_min).min(1.0);
+                    if pl.intensity * (lin_max * lin_max) * ndl_max <= MIN_STRENGTH {
+                        continue;
+                    }
+                }
+
                 let ro = [
                     pe[0] + nv[0] * 0.02,
                     pe[1] + nv[1] * 0.02,
@@ -770,12 +795,13 @@ pub(super) fn bake_point_light_lm_tri(
                         samples[0][1] - ro[1],
                         samples[0][2] - ro[2],
                     ];
-                    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-                    if let Some(t) = bvh.closest_hit(ro, dir, 1e-4, 1.0 - 1e-4)
-                        && t * len >= EXTRAP_WALL_DIST
-                    {
-                        sample_p = pe;
-                        extrap_shadow = true;
+                    let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                    if len_sq > EXTRAP_WALL_DIST * EXTRAP_WALL_DIST {
+                        let t_wall = EXTRAP_WALL_DIST / len_sq.sqrt();
+                        if !bvh.any_hit(ro, dir, 1e-4, t_wall) {
+                            sample_p = pe;
+                            extrap_shadow = true;
+                        }
                     }
                 }
             }
@@ -886,15 +912,15 @@ pub(super) fn bake_point_light_lm_tri(
     // a luxel staircase. Neighbours outside the chart box are ray-tested on the planar extension
     // (only for charts that contain a shadow edge) so the filter is not truncated at triangle
     // borders; unusable neighbours reuse the centre value.
-    let pw = cw + 4;
+    let pw = cw + 2;
     if has_shadow_edge {
         scratch.pad.clear();
-        scratch.pad.resize(pw * (ch + 4), f32::NAN);
+        scratch.pad.resize(pw * (ch + 2), f32::NAN);
         for dy in 0..ch {
             for dx in 0..cw {
                 let c = dy * cw + dx;
                 if scratch.vis[c] != 0 {
-                    scratch.pad[(dy + 2) * pw + dx + 2] = scratch.vis_f[c];
+                    scratch.pad[(dy + 1) * pw + dx + 1] = scratch.vis_f[c];
                 }
             }
         }
@@ -915,15 +941,15 @@ pub(super) fn bake_point_light_lm_tri(
                 let mut wsum = 0.0f32;
                 for oy in -2isize..=2 {
                     for ox in -2isize..=2 {
-                        let nx = dx as isize + ox;
-                        let ny = dy as isize + oy;
+                        let qx = (dx as isize + ox).clamp(-1, cw as isize);
+                        let qy = (dy as isize + oy).clamp(-1, ch as isize);
                         let w = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
-                        let pidx = (ny + 2) as usize * pw + (nx + 2) as usize;
+                        let pidx = (qy + 1) as usize * pw + (qx + 1) as usize;
                         let mut val = scratch.pad[pidx];
-                        let inside = nx >= 0 && ny >= 0 && (nx as usize) < cw && (ny as usize) < ch;
+                        let inside = qx >= 0 && qy >= 0 && (qx as usize) < cw && (qy as usize) < ch;
                         if val.is_nan() && !inside {
-                            let u = chart.u_at_lx0 + nx as f32 * chart.step_u;
-                            let v = chart.v_at_ly0 + ny as f32 * chart.step_v;
+                            let u = chart.u_at_lx0 + qx as f32 * chart.step_u;
+                            let v = chart.v_at_ly0 + qy as f32 * chart.step_v;
                             val = ring_coverage(
                                 &chart,
                                 nv,

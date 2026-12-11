@@ -503,7 +503,7 @@ impl Framebuffer {
             return 0;
         };
 
-        if self.prof_enabled && drawn >= 200 {
+        if self.prof_enabled && bvh.is_some() && drawn >= 200 {
             self.record_rast_prof(
                 (t1 - t0).as_nanos() as u64,
                 (t2 - t1).as_nanos() as u64,
