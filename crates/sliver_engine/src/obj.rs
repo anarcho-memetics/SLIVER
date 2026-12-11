@@ -567,6 +567,36 @@ fn build_obj_map(
     lights.extend(emissive_lights);
     dedup_lights(&mut lights, 2.0);
     if lights.is_empty() && !has_sky {
+        // No light source in the model (e.g. a Quake map converted to .obj): scatter omni
+        // lights over the walkable floors so the map is not pitch black.
+        const SPACING: f32 = 6.5;
+        const LIFT: f32 = 1.7;
+        const MAX_AUTO_LIGHTS: usize = 192;
+        let mut auto: Vec<WadLightHint> = Vec::new();
+        for f in &walkable_floors {
+            if auto.len() >= MAX_AUTO_LIGHTS {
+                break;
+            }
+            let pos = *f + Vec3::new(0.0, LIFT, 0.0);
+            if auto.iter().all(|l| (l.pos - pos).len() >= SPACING) {
+                auto.push(WadLightHint {
+                    pos,
+                    dir: Vec3::new(0.0, -1.0, 0.0),
+                    color: [1.0, 0.93, 0.8],
+                    intensity: 0.85,
+                    range: SPACING * 1.8,
+                    is_spot: false,
+                    priority: false,
+                });
+            }
+        }
+        eprintln!(
+            "[OBJ] '{name}': no lights found, added {} automatic lights",
+            auto.len()
+        );
+        lights.extend(auto);
+    }
+    if lights.is_empty() && !has_sky {
         let light_y = (bmax.y - 0.35).max(bmin.y + 0.5);
         lights.push(WadLightHint {
             pos: Vec3::new(center.x, light_y, center.z),
