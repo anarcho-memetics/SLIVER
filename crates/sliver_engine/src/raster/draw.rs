@@ -1,6 +1,7 @@
 //! Part of the rasterizer (see `mod.rs`).
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 impl Framebuffer {
     #[allow(clippy::too_many_arguments)]
@@ -221,7 +222,9 @@ impl Framebuffer {
             && cand_count >= 512
             && let Some(pool) = self.pool.as_ref()
         {
-            let chunk_size = cand_count.div_ceil(workers);
+            const P1_BATCH: usize = 256;
+            let next_item = AtomicUsize::new(0);
+            let next_ref = &next_item;
             let vis_slice = (active_cache.is_none() && bvh.is_some())
                 .then_some(self.visible_indices.as_slice());
             let ranges_slice = active_cache.map(|_| self.visible_ranges.as_slice());
@@ -234,23 +237,26 @@ impl Framebuffer {
             let p1_ref = &p1;
 
             pool.in_place_scope(|s| {
-                for (w_idx, (flags, w)) in worker_flags[..workers - 1]
+                for (flags, w) in worker_flags[..workers - 1]
                     .iter_mut()
                     .zip(scratch.iter_mut())
-                    .enumerate()
                 {
-                    let start = (w_idx + 1) * chunk_size;
-                    let end = (start + chunk_size).min(cand_count);
                     w.proj.clear();
                     w.trans.clear();
                     w.gouraud.clear();
                     w.trans_gouraud.clear();
-                    if start < end {
-                        s.spawn(move |_| {
-                            let mut w_sky = false;
-                            let mut w_lit = false;
-                            if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
-                                for_each_slot_slice(ranges, start, end - start, |a, b| {
+                    s.spawn(move |_| {
+                        let mut w_sky = false;
+                        let mut w_lit = false;
+                        if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
+                            let mut cursor = RangeCursor::new(ranges);
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let take = P1_BATCH.min(cand_count - start);
+                                cursor.for_each_next(start, take, |a, b| {
                                     for slot in a..b {
                                         process_cached_tri_into(
                                             slot,
@@ -266,7 +272,14 @@ impl Framebuffer {
                                         );
                                     }
                                 });
-                            } else if let Some(vis) = vis_slice {
+                            }
+                        } else if let Some(vis) = vis_slice {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
                                 for &idx in &vis[start..end] {
                                     process_tri_into(
                                         idx as usize,
@@ -280,7 +293,14 @@ impl Framebuffer {
                                         &mut w_lit,
                                     );
                                 }
-                            } else {
+                            }
+                        } else {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
                                 for (idx, tri) in tris[start..end].iter().enumerate() {
                                     process_tri_into(
                                         start + idx,
@@ -295,19 +315,47 @@ impl Framebuffer {
                                     );
                                 }
                             }
-                            *flags = (w_sky, w_lit);
-                        });
-                    }
+                        }
+                        *flags = (w_sky, w_lit);
+                    });
                 }
 
-                let main_end = chunk_size.min(cand_count);
                 if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
-                    for_each_slot_slice(ranges, 0, main_end, |a, b| {
-                        for slot in a..b {
-                            process_cached_tri_into(
-                                slot,
-                                cache,
-                                tris,
+                    let mut cursor = RangeCursor::new(ranges);
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let take = P1_BATCH.min(cand_count - start);
+                        cursor.for_each_next(start, take, |a, b| {
+                            for slot in a..b {
+                                process_cached_tri_into(
+                                    slot,
+                                    cache,
+                                    tris,
+                                    p1_ref,
+                                    projected_main,
+                                    trans_main,
+                                    gouraud_main,
+                                    trans_gouraud_main,
+                                    &mut has_sky,
+                                    &mut any_lit,
+                                );
+                            }
+                        });
+                    }
+                } else if let Some(vis) = vis_slice {
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for &idx in &vis[start..end] {
+                            process_tri_into(
+                                idx as usize,
+                                &tris[idx as usize],
                                 p1_ref,
                                 projected_main,
                                 trans_main,
@@ -317,34 +365,27 @@ impl Framebuffer {
                                 &mut any_lit,
                             );
                         }
-                    });
-                } else if let Some(vis) = vis_slice {
-                    for &idx in &vis[..main_end] {
-                        process_tri_into(
-                            idx as usize,
-                            &tris[idx as usize],
-                            p1_ref,
-                            projected_main,
-                            trans_main,
-                            gouraud_main,
-                            trans_gouraud_main,
-                            &mut has_sky,
-                            &mut any_lit,
-                        );
                     }
                 } else {
-                    for (idx, tri) in tris[..main_end].iter().enumerate() {
-                        process_tri_into(
-                            idx,
-                            tri,
-                            p1_ref,
-                            projected_main,
-                            trans_main,
-                            gouraud_main,
-                            trans_gouraud_main,
-                            &mut has_sky,
-                            &mut any_lit,
-                        );
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for (idx, tri) in tris[start..end].iter().enumerate() {
+                            process_tri_into(
+                                start + idx,
+                                tri,
+                                p1_ref,
+                                projected_main,
+                                trans_main,
+                                gouraud_main,
+                                trans_gouraud_main,
+                                &mut has_sky,
+                                &mut any_lit,
+                            );
+                        }
                     }
                 }
             });
@@ -436,6 +477,678 @@ impl Framebuffer {
         }
 
         let t2 = Instant::now();
+        let Some((drawn, bin_ns, p2_ns, p2_stats)) = self.finish_phase2(
+            textures,
+            lm_view,
+            fog,
+            spec,
+            flashlight,
+            cam,
+            &pctx,
+            use_sky_backdrop,
+            active_sky_tex,
+            has_sky,
+            any_lit,
+        ) else {
+            return 0;
+        };
+
+        if self.prof_enabled && drawn >= 200 {
+            self.record_rast_prof(
+                (t1 - t0).as_nanos() as u64,
+                (t2 - t1).as_nanos() as u64,
+                bin_ns,
+                p2_ns,
+                cand_count,
+                drawn,
+                self.strip_bins.iter().map(Vec::len).sum(),
+                &p2_stats,
+            );
+        }
+
+        drawn
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_world_stereo_inner(
+        &mut self,
+        right_fb: &mut Framebuffer,
+        tris: &[Tri],
+        bvh: Option<&Bvh>,
+        bvh_cache: Option<&BvhTriCache>,
+        textures: &[Texture],
+        lightmap: Option<&LightmapAtlas>,
+        pvs: Option<&PvsData>,
+        cam: &Camera,
+        half_ipd: f32,
+        cfg: &RenderConfig,
+    ) -> usize {
+        if self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        let lm_view = lightmap.and_then(|lm| {
+            if lm.width > 0
+                && lm.height > 0
+                && lm.width.is_power_of_two()
+                && lm.luxels.len() == lm.width * lm.height
+            {
+                Some(LightmapView {
+                    luxels: &lm.luxels,
+                    w_shift: lm.width.trailing_zeros(),
+                    max_x: lm.width - 1,
+                    max_y: lm.height - 1,
+                })
+            } else {
+                None
+            }
+        });
+        let (right, up, forward) = cam.basis();
+        let cam_l = Camera {
+            pos: cam.pos - right * half_ipd,
+            yaw: cam.yaw,
+            pitch: cam.pitch,
+            fov_y_rad: cam.fov_y_rad,
+            near: cam.near,
+        };
+        let cam_r = Camera {
+            pos: cam.pos + right * half_ipd,
+            yaw: cam.yaw,
+            pitch: cam.pitch,
+            fov_y_rad: cam.fov_y_rad,
+            near: cam.near,
+        };
+        let pvs_l = pvs.and_then(|p| p.row_for_pos([cam_l.pos.x, cam_l.pos.y, cam_l.pos.z]));
+        let pvs_r = pvs.and_then(|p| p.row_for_pos([cam_r.pos.x, cam_r.pos.y, cam_r.pos.z]));
+
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        let focal = (hf * 0.5) / (cam.fov_y_rad * 0.5).tan();
+        let iz_near = 1.0 / cfg.fog_start.max(1e-4);
+        let iz_far = 1.0 / cfg.fog_end.max(cfg.fog_start + 1e-4);
+        let fog = FogParams {
+            packed: pack_rgb(cfg.fog_color[0], cfg.fog_color[1], cfg.fog_color[2]),
+            start: cfg.fog_start,
+            iz_near,
+            iz_far,
+            inv_iz_span: 256.0 / (iz_near - iz_far),
+            enabled: cfg.fog_enabled,
+        };
+        let spec = SpecParams {
+            l_view: [
+                cfg.light_dir.dot(right),
+                cfg.light_dir.dot(up),
+                cfg.light_dir.dot(forward),
+            ],
+            inv_focal: 1.0 / focal,
+            cx: wf * 0.5,
+            cy: hf * 0.5,
+        };
+        let flashlight = match self.flashlight {
+            Some(fl)
+                if fl.range > 0.0
+                    && fl.intensity > 0.0
+                    && cfg.vertex_lighting
+                    && !cfg.debug_slivers =>
+            {
+                FlashlightParams {
+                    enabled: true,
+                    range_sq: fl.range * fl.range,
+                    inv_range: 1.0 / fl.range,
+                    falloff_k: fl.falloff_k,
+                    f_range: fl.f_range,
+                    inv_range_span: 1.0 / (1.0 - fl.f_range).max(1e-4),
+                    cos_outer: fl.cos_outer,
+                    cos_outer_sq: fl.cos_outer.max(0.0) * fl.cos_outer.max(0.0),
+                    inv_cone_span: 1.0 / (fl.cos_inner - fl.cos_outer).max(1e-4),
+                    color: fl.color,
+                    intensity: fl.intensity,
+                    inv_focal: 1.0 / focal,
+                    cx: wf * 0.5,
+                    cy: hf * 0.5,
+                }
+            }
+            _ => FlashlightParams {
+                enabled: false,
+                range_sq: 0.0,
+                inv_range: 0.0,
+                falloff_k: 0.0,
+                f_range: 0.0,
+                inv_range_span: 0.0,
+                cos_outer: 1.0,
+                cos_outer_sq: 1.0,
+                inv_cone_span: 0.0,
+                color: [0.0; 3],
+                intensity: 0.0,
+                inv_focal: 0.0,
+                cx: 0.0,
+                cy: 0.0,
+            },
+        };
+        self.point_lights_view.clear();
+        right_fb.point_lights_view.clear();
+
+        let pctx = ProjCtx {
+            width: self.width,
+            height: self.height,
+            wf,
+            hf,
+            cx: wf * 0.5,
+            cy: hf * 0.5,
+            focal,
+            inv_focal: 1.0 / focal,
+            fog_enabled: fog.enabled,
+            fog_start: fog.start,
+            fl_inv_range: flashlight.inv_range,
+            fl_range_sq: flashlight.range_sq,
+            fl_cos_outer_sq: flashlight.cos_outer_sq,
+            fl_has_cone: flashlight.cos_outer > 0.0,
+        };
+
+        let active_sky_tex = if cfg.textures_enabled && !cfg.debug_slivers {
+            cfg.sky_tex_id.filter(|&id| {
+                textures
+                    .get(id as usize)
+                    .is_some_and(|t| t.width > 0 && t.height > 0)
+            })
+        } else {
+            None
+        };
+        let use_sky_backdrop_l = self.has_sky_backdrop
+            && !cfg.debug_slivers
+            && self.sky_backdrop.len() == self.color.len();
+        let use_sky_backdrop_r = right_fb.has_sky_backdrop
+            && !cfg.debug_slivers
+            && right_fb.sky_backdrop.len() == right_fb.color.len();
+
+        let t0 = Instant::now();
+        let active_cache =
+            bvh.and_then(|b| bvh_cache.filter(|c| c.len() == b.prim_indices().len()));
+        let mut cached_cand_count = 0usize;
+        if let Some(bvh) = bvh {
+            let half_w = wf * 0.5 + 1.0;
+            let apex_dz = half_ipd * focal / half_w;
+            let frustum = Frustum::from_camera(
+                cam.pos - forward * apex_dz,
+                right,
+                up,
+                forward,
+                wf + 2.0,
+                hf + 2.0,
+                focal,
+                cam.near + apex_dz,
+                None,
+            );
+            if active_cache.is_some() {
+                cached_cand_count = bvh.query_frustum_ranges(&frustum, &mut self.visible_ranges);
+            } else {
+                bvh.query_frustum(&frustum, &mut self.visible_indices);
+            }
+        }
+        let t1 = Instant::now();
+
+        self.projected.clear();
+        self.trans_projected.clear();
+        self.gouraud.clear();
+        self.trans_gouraud.clear();
+        right_fb.projected.clear();
+        right_fb.trans_projected.clear();
+        right_fb.gouraud.clear();
+        right_fb.trans_gouraud.clear();
+
+        let mut has_sky_l = false;
+        let mut any_lit_l = false;
+        let mut has_sky_r = false;
+        let mut any_lit_r = false;
+
+        let p1 = Phase1Ctx {
+            cam,
+            right,
+            up,
+            forward,
+            cfg,
+            textures,
+            pvs_row: pvs_l,
+            point_lights: &[],
+            tri_light_masks: None,
+            pctx,
+            time_sec: self.time_sec,
+            use_sky_backdrop: use_sky_backdrop_l || use_sky_backdrop_r,
+            active_sky_tex,
+            has_lightmap: lm_view.is_some(),
+            flashlight_enabled: flashlight.enabled,
+            pl_count: 0,
+        };
+
+        let cand_count = if active_cache.is_some() {
+            cached_cand_count
+        } else if bvh.is_some() {
+            self.visible_indices.len()
+        } else {
+            tris.len()
+        };
+        let workers = self.num_threads.min(MAX_THREADS);
+        if workers > 1
+            && cand_count >= 512
+            && let Some(pool) = self.pool.as_ref()
+        {
+            const P1_BATCH: usize = 256;
+            if self.stereo_scratch.len() < workers - 1 {
+                self.stereo_scratch
+                    .resize_with(workers - 1, StereoPhase1Scratch::default);
+            }
+            let next_item = AtomicUsize::new(0);
+            let next_ref = &next_item;
+            let vis_slice = (active_cache.is_none() && bvh.is_some())
+                .then_some(self.visible_indices.as_slice());
+            let ranges_slice = active_cache.map(|_| self.visible_ranges.as_slice());
+            let proj_l_main = &mut self.projected;
+            let trans_l_main = &mut self.trans_projected;
+            let gouraud_l_main = &mut self.gouraud;
+            let trans_gouraud_l_main = &mut self.trans_gouraud;
+            let proj_r_main = &mut right_fb.projected;
+            let trans_r_main = &mut right_fb.trans_projected;
+            let gouraud_r_main = &mut right_fb.gouraud;
+            let trans_gouraud_r_main = &mut right_fb.trans_gouraud;
+            let scratch = &mut self.stereo_scratch[..workers - 1];
+            let mut worker_flags = [(false, false, false, false); MAX_THREADS];
+            let p1_ref = &p1;
+
+            pool.in_place_scope(|s| {
+                for (flags, w) in worker_flags[..workers - 1]
+                    .iter_mut()
+                    .zip(scratch.iter_mut())
+                {
+                    w.proj_l.clear();
+                    w.trans_l.clear();
+                    w.gouraud_l.clear();
+                    w.trans_gouraud_l.clear();
+                    w.proj_r.clear();
+                    w.trans_r.clear();
+                    w.gouraud_r.clear();
+                    w.trans_gouraud_r.clear();
+                    s.spawn(move |_| {
+                        let mut w_sky_l = false;
+                        let mut w_lit_l = false;
+                        let mut w_sky_r = false;
+                        let mut w_lit_r = false;
+                        if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
+                            let mut cursor = RangeCursor::new(ranges);
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let take = P1_BATCH.min(cand_count - start);
+                                cursor.for_each_next(start, take, |a, b| {
+                                    for slot in a..b {
+                                        process_cached_tri_stereo_into(
+                                            slot,
+                                            cache,
+                                            tris,
+                                            p1_ref,
+                                            pvs_r,
+                                            half_ipd,
+                                            &mut w.proj_l,
+                                            &mut w.trans_l,
+                                            &mut w.gouraud_l,
+                                            &mut w.trans_gouraud_l,
+                                            &mut w.proj_r,
+                                            &mut w.trans_r,
+                                            &mut w.gouraud_r,
+                                            &mut w.trans_gouraud_r,
+                                            &mut w_sky_l,
+                                            &mut w_lit_l,
+                                            &mut w_sky_r,
+                                            &mut w_lit_r,
+                                        );
+                                    }
+                                });
+                            }
+                        } else if let Some(vis) = vis_slice {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
+                                for &idx in &vis[start..end] {
+                                    process_tri_stereo_into(
+                                        idx as usize,
+                                        &tris[idx as usize],
+                                        p1_ref,
+                                        pvs_r,
+                                        half_ipd,
+                                        &mut w.proj_l,
+                                        &mut w.trans_l,
+                                        &mut w.gouraud_l,
+                                        &mut w.trans_gouraud_l,
+                                        &mut w.proj_r,
+                                        &mut w.trans_r,
+                                        &mut w.gouraud_r,
+                                        &mut w.trans_gouraud_r,
+                                        &mut w_sky_l,
+                                        &mut w_lit_l,
+                                        &mut w_sky_r,
+                                        &mut w_lit_r,
+                                    );
+                                }
+                            }
+                        } else {
+                            loop {
+                                let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                                if start >= cand_count {
+                                    break;
+                                }
+                                let end = (start + P1_BATCH).min(cand_count);
+                                for (idx, tri) in tris[start..end].iter().enumerate() {
+                                    process_tri_stereo_into(
+                                        start + idx,
+                                        tri,
+                                        p1_ref,
+                                        pvs_r,
+                                        half_ipd,
+                                        &mut w.proj_l,
+                                        &mut w.trans_l,
+                                        &mut w.gouraud_l,
+                                        &mut w.trans_gouraud_l,
+                                        &mut w.proj_r,
+                                        &mut w.trans_r,
+                                        &mut w.gouraud_r,
+                                        &mut w.trans_gouraud_r,
+                                        &mut w_sky_l,
+                                        &mut w_lit_l,
+                                        &mut w_sky_r,
+                                        &mut w_lit_r,
+                                    );
+                                }
+                            }
+                        }
+                        *flags = (w_sky_l, w_lit_l, w_sky_r, w_lit_r);
+                    });
+                }
+
+                if let (Some(cache), Some(ranges)) = (active_cache, ranges_slice) {
+                    let mut cursor = RangeCursor::new(ranges);
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let take = P1_BATCH.min(cand_count - start);
+                        cursor.for_each_next(start, take, |a, b| {
+                            for slot in a..b {
+                                process_cached_tri_stereo_into(
+                                    slot,
+                                    cache,
+                                    tris,
+                                    p1_ref,
+                                    pvs_r,
+                                    half_ipd,
+                                    proj_l_main,
+                                    trans_l_main,
+                                    gouraud_l_main,
+                                    trans_gouraud_l_main,
+                                    proj_r_main,
+                                    trans_r_main,
+                                    gouraud_r_main,
+                                    trans_gouraud_r_main,
+                                    &mut has_sky_l,
+                                    &mut any_lit_l,
+                                    &mut has_sky_r,
+                                    &mut any_lit_r,
+                                );
+                            }
+                        });
+                    }
+                } else if let Some(vis) = vis_slice {
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for &idx in &vis[start..end] {
+                            process_tri_stereo_into(
+                                idx as usize,
+                                &tris[idx as usize],
+                                p1_ref,
+                                pvs_r,
+                                half_ipd,
+                                proj_l_main,
+                                trans_l_main,
+                                gouraud_l_main,
+                                trans_gouraud_l_main,
+                                proj_r_main,
+                                trans_r_main,
+                                gouraud_r_main,
+                                trans_gouraud_r_main,
+                                &mut has_sky_l,
+                                &mut any_lit_l,
+                                &mut has_sky_r,
+                                &mut any_lit_r,
+                            );
+                        }
+                    }
+                } else {
+                    loop {
+                        let start = next_ref.fetch_add(P1_BATCH, Ordering::Relaxed);
+                        if start >= cand_count {
+                            break;
+                        }
+                        let end = (start + P1_BATCH).min(cand_count);
+                        for (idx, tri) in tris[start..end].iter().enumerate() {
+                            process_tri_stereo_into(
+                                start + idx,
+                                tri,
+                                p1_ref,
+                                pvs_r,
+                                half_ipd,
+                                proj_l_main,
+                                trans_l_main,
+                                gouraud_l_main,
+                                trans_gouraud_l_main,
+                                proj_r_main,
+                                trans_r_main,
+                                gouraud_r_main,
+                                trans_gouraud_r_main,
+                                &mut has_sky_l,
+                                &mut any_lit_l,
+                                &mut has_sky_r,
+                                &mut any_lit_r,
+                            );
+                        }
+                    }
+                }
+            });
+
+            proj_l_main.reserve(scratch.iter().map(|w| w.proj_l.len()).sum());
+            trans_l_main.reserve(scratch.iter().map(|w| w.trans_l.len()).sum());
+            gouraud_l_main.reserve(scratch.iter().map(|w| w.gouraud_l.len()).sum());
+            trans_gouraud_l_main.reserve(scratch.iter().map(|w| w.trans_gouraud_l.len()).sum());
+            proj_r_main.reserve(scratch.iter().map(|w| w.proj_r.len()).sum());
+            trans_r_main.reserve(scratch.iter().map(|w| w.trans_r.len()).sum());
+            gouraud_r_main.reserve(scratch.iter().map(|w| w.gouraud_r.len()).sum());
+            trans_gouraud_r_main.reserve(scratch.iter().map(|w| w.trans_gouraud_r.len()).sum());
+
+            for (&(wsl, wll, wsr, wlr), w) in worker_flags[..workers - 1].iter().zip(scratch.iter())
+            {
+                has_sky_l |= wsl;
+                any_lit_l |= wll;
+                has_sky_r |= wsr;
+                any_lit_r |= wlr;
+
+                merge_projected_slice(proj_l_main, gouraud_l_main, &w.proj_l, &w.gouraud_l);
+                merge_projected_slice(
+                    trans_l_main,
+                    trans_gouraud_l_main,
+                    &w.trans_l,
+                    &w.trans_gouraud_l,
+                );
+                merge_projected_slice(proj_r_main, gouraud_r_main, &w.proj_r, &w.gouraud_r);
+                merge_projected_slice(
+                    trans_r_main,
+                    trans_gouraud_r_main,
+                    &w.trans_r,
+                    &w.trans_gouraud_r,
+                );
+            }
+        } else if let Some(cache) = active_cache {
+            for &(s, e) in &self.visible_ranges {
+                for slot in s as usize..e as usize {
+                    process_cached_tri_stereo_into(
+                        slot,
+                        cache,
+                        tris,
+                        &p1,
+                        pvs_r,
+                        half_ipd,
+                        &mut self.projected,
+                        &mut self.trans_projected,
+                        &mut self.gouraud,
+                        &mut self.trans_gouraud,
+                        &mut right_fb.projected,
+                        &mut right_fb.trans_projected,
+                        &mut right_fb.gouraud,
+                        &mut right_fb.trans_gouraud,
+                        &mut has_sky_l,
+                        &mut any_lit_l,
+                        &mut has_sky_r,
+                        &mut any_lit_r,
+                    );
+                }
+            }
+        } else if bvh.is_some() {
+            for &idx in &self.visible_indices {
+                process_tri_stereo_into(
+                    idx as usize,
+                    &tris[idx as usize],
+                    &p1,
+                    pvs_r,
+                    half_ipd,
+                    &mut self.projected,
+                    &mut self.trans_projected,
+                    &mut self.gouraud,
+                    &mut self.trans_gouraud,
+                    &mut right_fb.projected,
+                    &mut right_fb.trans_projected,
+                    &mut right_fb.gouraud,
+                    &mut right_fb.trans_gouraud,
+                    &mut has_sky_l,
+                    &mut any_lit_l,
+                    &mut has_sky_r,
+                    &mut any_lit_r,
+                );
+            }
+        } else {
+            for (idx, tri) in tris.iter().enumerate() {
+                process_tri_stereo_into(
+                    idx,
+                    tri,
+                    &p1,
+                    pvs_r,
+                    half_ipd,
+                    &mut self.projected,
+                    &mut self.trans_projected,
+                    &mut self.gouraud,
+                    &mut self.trans_gouraud,
+                    &mut right_fb.projected,
+                    &mut right_fb.trans_projected,
+                    &mut right_fb.gouraud,
+                    &mut right_fb.trans_gouraud,
+                    &mut has_sky_l,
+                    &mut any_lit_l,
+                    &mut has_sky_r,
+                    &mut any_lit_r,
+                );
+            }
+        }
+        let t2 = Instant::now();
+
+        let left_res = self.finish_phase2(
+            textures,
+            lm_view,
+            fog,
+            spec,
+            flashlight,
+            &cam_l,
+            &pctx,
+            use_sky_backdrop_l,
+            active_sky_tex,
+            has_sky_l,
+            any_lit_l,
+        );
+        let right_res = right_fb.finish_phase2(
+            textures,
+            lm_view,
+            fog,
+            spec,
+            flashlight,
+            &cam_r,
+            &pctx,
+            use_sky_backdrop_r,
+            active_sky_tex,
+            has_sky_r,
+            any_lit_r,
+        );
+
+        let drawn_l = left_res.as_ref().map_or(0, |r| r.0);
+        let drawn_r = right_res.as_ref().map_or(0, |r| r.0);
+        let drawn = drawn_l + drawn_r;
+
+        if self.prof_enabled && drawn >= 200 {
+            let bin_ns = left_res.as_ref().map_or(0, |r| r.1) + right_res.as_ref().map_or(0, |r| r.1);
+            let p2_ns = left_res.as_ref().map_or(0, |r| r.2) + right_res.as_ref().map_or(0, |r| r.2);
+            let merged_p2 = P2Stats::default();
+            for res in [&left_res, &right_res].into_iter().flatten() {
+                merged_p2
+                    .hiz_cull
+                    .fetch_add(res.3.hiz_cull.load(Ordering::Relaxed), Ordering::Relaxed);
+                merged_p2
+                    .hiz_recomp
+                    .fetch_add(res.3.hiz_recomp.load(Ordering::Relaxed), Ordering::Relaxed);
+                merged_p2
+                    .span_full
+                    .fetch_add(res.3.span_full.load(Ordering::Relaxed), Ordering::Relaxed);
+                merged_p2
+                    .span_part
+                    .fetch_add(res.3.span_part.load(Ordering::Relaxed), Ordering::Relaxed);
+                merged_p2
+                    .span_skip
+                    .fetch_add(res.3.span_skip.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            let bin_refs: usize = self.strip_bins.iter().map(Vec::len).sum::<usize>()
+                + right_fb.strip_bins.iter().map(Vec::len).sum::<usize>();
+            self.record_rast_prof(
+                (t1 - t0).as_nanos() as u64,
+                (t2 - t1).as_nanos() as u64,
+                bin_ns,
+                p2_ns,
+                cand_count,
+                drawn,
+                bin_refs,
+                &merged_p2,
+            );
+        }
+
+        drawn
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_phase2(
+        &mut self,
+        textures: &[Texture],
+        lm_view: Option<LightmapView<'_>>,
+        fog: FogParams,
+        spec: SpecParams,
+        flashlight: FlashlightParams,
+        cam: &Camera,
+        pctx: &ProjCtx,
+        use_sky_backdrop: bool,
+        active_sky_tex: Option<u16>,
+        has_sky: bool,
+        any_lit: bool,
+    ) -> Option<(usize, u64, u64, P2Stats)> {
+        let t2 = Instant::now();
         let pending_clear = self.pending_clear.take();
         let pending_depth_clear = self.pending_depth_clear;
         self.pending_depth_clear = false;
@@ -448,7 +1161,7 @@ impl Framebuffer {
             } else if pending_depth_clear {
                 self.inv_z.fill(0.0);
             }
-            return 0;
+            return None;
         }
 
         if has_sky
@@ -460,11 +1173,10 @@ impl Framebuffer {
                 sky_id,
                 &textures[sky_id as usize],
                 cam,
-                &pctx,
+                pctx,
             );
         }
 
-        // Front-to-back (largest 1/z sum first) so nearer walls reject background overdraw.
         bin_in_depth_order::<false>(
             &self.projected,
             |t| !t.sort_iz.to_bits(),
@@ -473,7 +1185,6 @@ impl Framebuffer {
             Some(&mut self.projected_bounds),
             &mut self.strip_bins,
         );
-        // Back-to-front (smallest 1/z sum first) for proper alpha/additive compositing.
         bin_in_depth_order::<true>(
             &self.trans_projected,
             |t| t.sort_iz.to_bits(),
@@ -484,7 +1195,6 @@ impl Framebuffer {
         );
         let t3 = Instant::now();
 
-        // Phase 2: rasterize L2-sized horizontal strips in place without buffer copies.
         let width = self.width;
         let strip_px = STRIP_ROWS * width;
         let p2_stats = P2Stats::default();
@@ -509,9 +1219,9 @@ impl Framebuffer {
                 flashlight,
                 point_lights: PointLightsCtx {
                     lights: &self.point_lights_view,
-                    inv_focal: 1.0 / focal,
-                    cx: wf * 0.5,
-                    cy: hf * 0.5,
+                    inv_focal: pctx.inv_focal,
+                    cx: pctx.cx,
+                    cy: pctx.cy,
                 },
             },
             stats: &p2_stats,
@@ -614,64 +1324,101 @@ impl Framebuffer {
         }
         let t4 = Instant::now();
 
-        if self.prof_enabled && drawn >= 200 {
-            self.prof_frames += 1;
-            self.prof_bvh_ns += (t1 - t0).as_nanos() as u64;
-            self.prof_p1_ns += (t2 - t1).as_nanos() as u64;
-            self.prof_bin_ns += (t3 - t2).as_nanos() as u64;
-            self.prof_p2_ns += (t4 - t3).as_nanos() as u64;
-            self.prof_cand += cand_count as u64;
-            self.prof_drawn += drawn as u64;
-            let bin_refs: usize = self.strip_bins.iter().map(Vec::len).sum();
-            self.prof_bin_refs += bin_refs as u64;
-            self.prof_hiz_cull += p2_stats.hiz_cull.load(Ordering::Relaxed);
-            self.prof_hiz_recomp += p2_stats.hiz_recomp.load(Ordering::Relaxed);
-            self.prof_span_full += p2_stats.span_full.load(Ordering::Relaxed);
-            self.prof_span_part += p2_stats.span_part.load(Ordering::Relaxed);
-            self.prof_span_skip += p2_stats.span_skip.load(Ordering::Relaxed);
-            if self.prof_frames >= 60 {
-                let n = f64::from(self.prof_frames);
-                let nu = u64::from(self.prof_frames);
-                let to_ms = 1.0 / (n * 1_000_000.0);
-                let bvh_ms = self.prof_bvh_ns as f64 * to_ms;
-                let p1_ms = self.prof_p1_ns as f64 * to_ms;
-                let bin_ms = self.prof_bin_ns as f64 * to_ms;
-                let p2_ms = self.prof_p2_ns as f64 * to_ms;
-                eprintln!(
-                    "[RAST-PROF] bvh {:5.2} | p1 {:5.2} | bin {:5.2} | p2 {:5.2} | tot {:5.2} ms | cand {:5} -> drawn {:5} | refs {:6} | thr {} | hiz c {:5} r {:5} | sp f {:5} p {:5} s {:5}",
-                    bvh_ms,
-                    p1_ms,
-                    bin_ms,
-                    p2_ms,
-                    bvh_ms + p1_ms + bin_ms + p2_ms,
-                    self.prof_cand / nu,
-                    self.prof_drawn / nu,
-                    self.prof_bin_refs / nu,
-                    self.num_threads,
-                    self.prof_hiz_cull / nu,
-                    self.prof_hiz_recomp / nu,
-                    self.prof_span_full / nu,
-                    self.prof_span_part / nu,
-                    self.prof_span_skip / nu,
-                );
-                self.prof_frames = 0;
-                self.prof_bvh_ns = 0;
-                self.prof_p1_ns = 0;
-                self.prof_bin_ns = 0;
-                self.prof_p2_ns = 0;
-                self.prof_cand = 0;
-                self.prof_drawn = 0;
-                self.prof_bin_refs = 0;
-                self.prof_hiz_cull = 0;
-                self.prof_hiz_recomp = 0;
-                self.prof_span_full = 0;
-                self.prof_span_part = 0;
-                self.prof_span_skip = 0;
-            }
-        }
-
-        drawn
+        Some((
+            drawn,
+            (t3 - t2).as_nanos() as u64,
+            (t4 - t3).as_nanos() as u64,
+            p2_stats,
+        ))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rast_prof(
+        &mut self,
+        bvh_ns: u64,
+        p1_ns: u64,
+        bin_ns: u64,
+        p2_ns: u64,
+        cand_count: usize,
+        drawn: usize,
+        bin_refs: usize,
+        p2_stats: &P2Stats,
+    ) {
+        self.prof_frames += 1;
+        self.prof_bvh_ns += bvh_ns;
+        self.prof_p1_ns += p1_ns;
+        self.prof_bin_ns += bin_ns;
+        self.prof_p2_ns += p2_ns;
+        self.prof_cand += cand_count as u64;
+        self.prof_drawn += drawn as u64;
+        self.prof_bin_refs += bin_refs as u64;
+        self.prof_hiz_cull += p2_stats.hiz_cull.load(Ordering::Relaxed);
+        self.prof_hiz_recomp += p2_stats.hiz_recomp.load(Ordering::Relaxed);
+        self.prof_span_full += p2_stats.span_full.load(Ordering::Relaxed);
+        self.prof_span_part += p2_stats.span_part.load(Ordering::Relaxed);
+        self.prof_span_skip += p2_stats.span_skip.load(Ordering::Relaxed);
+        if self.prof_frames >= 60 {
+            let n = f64::from(self.prof_frames);
+            let nu = u64::from(self.prof_frames);
+            let to_ms = 1.0 / (n * 1_000_000.0);
+            let bvh_ms = self.prof_bvh_ns as f64 * to_ms;
+            let p1_ms = self.prof_p1_ns as f64 * to_ms;
+            let bin_ms = self.prof_bin_ns as f64 * to_ms;
+            let p2_ms = self.prof_p2_ns as f64 * to_ms;
+            eprintln!(
+                "[RAST-PROF] bvh {:5.2} | p1 {:5.2} | bin {:5.2} | p2 {:5.2} | tot {:5.2} ms | cand {:5} -> drawn {:5} | refs {:6} | thr {} | hiz c {:5} r {:5} | sp f {:5} p {:5} s {:5}",
+                bvh_ms,
+                p1_ms,
+                bin_ms,
+                p2_ms,
+                bvh_ms + p1_ms + bin_ms + p2_ms,
+                self.prof_cand / nu,
+                self.prof_drawn / nu,
+                self.prof_bin_refs / nu,
+                self.num_threads,
+                self.prof_hiz_cull / nu,
+                self.prof_hiz_recomp / nu,
+                self.prof_span_full / nu,
+                self.prof_span_part / nu,
+                self.prof_span_skip / nu,
+            );
+            self.prof_frames = 0;
+            self.prof_bvh_ns = 0;
+            self.prof_p1_ns = 0;
+            self.prof_bin_ns = 0;
+            self.prof_p2_ns = 0;
+            self.prof_cand = 0;
+            self.prof_drawn = 0;
+            self.prof_bin_refs = 0;
+            self.prof_hiz_cull = 0;
+            self.prof_hiz_recomp = 0;
+            self.prof_span_full = 0;
+            self.prof_span_part = 0;
+            self.prof_span_skip = 0;
+        }
+    }
+}
+
+#[inline]
+fn merge_projected_slice(
+    dst_proj: &mut Vec<ProjectedTri>,
+    dst_gouraud: &mut Vec<GouraudGrads>,
+    src_proj: &[ProjectedTri],
+    src_gouraud: &[GouraudGrads],
+) {
+    let g_off = dst_gouraud.len() as u32;
+    if g_off == 0 || src_gouraud.is_empty() {
+        dst_proj.extend_from_slice(src_proj);
+    } else {
+        dst_proj.extend(src_proj.iter().map(|&t| {
+            let mut t = t;
+            if t.gouraud_idx != u32::MAX {
+                t.gouraud_idx += g_off;
+            }
+            t
+        }));
+    }
+    dst_gouraud.extend_from_slice(src_gouraud);
 }
 
 #[derive(Clone, Copy)]
@@ -694,26 +1441,53 @@ pub(super) struct Phase1Ctx<'a> {
     pub(super) pl_count: usize,
 }
 
-#[inline]
-pub(super) fn for_each_slot_slice(
-    ranges: &[(u32, u32)],
-    mut skip: usize,
-    mut take: usize,
-    mut f: impl FnMut(usize, usize),
-) {
-    for &(s, e) in ranges {
-        if take == 0 {
-            break;
+struct RangeCursor<'a> {
+    ranges: &'a [(u32, u32)],
+    r_idx: usize,
+    r_off: usize,
+    pos: usize,
+}
+
+impl<'a> RangeCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(u32, u32)]) -> Self {
+        Self {
+            ranges,
+            r_idx: 0,
+            r_off: 0,
+            pos: 0,
         }
-        let len = (e - s) as usize;
-        if skip >= len {
-            skip -= len;
-            continue;
+    }
+
+    #[inline]
+    fn for_each_next(&mut self, start: usize, mut take: usize, mut f: impl FnMut(usize, usize)) {
+        let mut skip = start - self.pos;
+        while self.r_idx < self.ranges.len() && skip > 0 {
+            let (s, e) = self.ranges[self.r_idx];
+            let rem = (e - s) as usize - self.r_off;
+            if skip >= rem {
+                skip -= rem;
+                self.r_idx += 1;
+                self.r_off = 0;
+            } else {
+                self.r_off += skip;
+                skip = 0;
+            }
         }
-        let a = s as usize + skip;
-        let n = (len - skip).min(take);
-        f(a, a + n);
-        skip = 0;
-        take -= n;
+        self.pos = start;
+        while self.r_idx < self.ranges.len() && take > 0 {
+            let (s, e) = self.ranges[self.r_idx];
+            let rem = (e - s) as usize - self.r_off;
+            let n = rem.min(take);
+            let a = s as usize + self.r_off;
+            f(a, a + n);
+            self.r_off += n;
+            self.pos += n;
+            take -= n;
+            if self.r_off == (e - s) as usize {
+                self.r_idx += 1;
+                self.r_off = 0;
+            }
+        }
     }
 }

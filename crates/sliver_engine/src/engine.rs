@@ -845,6 +845,7 @@ impl Engine {
                 &StereoScene {
                     world_tris: &self.world_tris,
                     world_bvh: Some(&self.world_bvh),
+                    world_bvh_cache: Some(&self.world_bvh_cache),
                     extra_tris,
                     extra_point_lights: &self.dynamic_point_lights,
                     extra_tri_light_masks: (!self.dynamic_point_lights.is_empty())

@@ -33,14 +33,22 @@ pub(super) struct BvhTriCold {
 pub struct BvhTriCache {
     pub(super) hot: Vec<BvhTriHot>,
     pub(super) cold: Vec<BvhTriCold>,
+    pub(super) vlight: Vec<[[u8; 3]; 3]>,
+    orig_to_slot: Vec<u32>,
 }
 
 impl BvhTriCache {
     pub fn build(tris: &[Tri], bvh: &Bvh) -> Self {
         let indices = bvh.prim_indices();
-        let mut hot = Vec::with_capacity(indices.len());
-        let mut cold = Vec::with_capacity(indices.len());
-        for &orig in indices {
+        let n = indices.len();
+        let mut hot = Vec::with_capacity(n);
+        let mut cold = Vec::with_capacity(n);
+        let mut vlight = Vec::with_capacity(n);
+        let mut orig_to_slot = vec![u32::MAX; tris.len()];
+        for (slot, &orig) in indices.iter().enumerate() {
+            if (orig as usize) < orig_to_slot.len() {
+                orig_to_slot[orig as usize] = slot as u32;
+            }
             let t = &tris[orig as usize];
             let raw_n = (t.p1 - t.p0).cross(t.p2 - t.p0);
             let raw_len2 = raw_n.dot(raw_n);
@@ -72,8 +80,34 @@ impl BvhTriCache {
                 scroll_uv: t.scroll_uv,
                 upward_spec,
             });
+            vlight.push(t.vlight);
         }
-        Self { hot, cold }
+        Self {
+            hot,
+            cold,
+            vlight,
+            orig_to_slot,
+        }
+    }
+
+    pub fn sync_vlights(&mut self, tris: &[Tri], tri_indices: &[u32]) {
+        for &orig in tri_indices {
+            let orig_usize = orig as usize;
+            if let Some(&slot) = self.orig_to_slot.get(orig_usize)
+                && slot != u32::MAX
+                && let Some(tri) = tris.get(orig_usize)
+            {
+                self.vlight[slot as usize] = tri.vlight;
+            }
+        }
+    }
+
+    pub fn sync_all_vlights(&mut self, tris: &[Tri]) {
+        for (slot, h) in self.hot.iter().enumerate() {
+            if let Some(tri) = tris.get(h.orig_idx as usize) {
+                self.vlight[slot] = tri.vlight;
+            }
+        }
     }
 
     #[inline(always)]

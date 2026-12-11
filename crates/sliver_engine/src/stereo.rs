@@ -1,5 +1,5 @@
 use crate::raster::{
-    Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+    BvhTriCache, Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
 };
 use crate::scene::{Skybox3D, Texture, Tri};
 use sliver_baker::lightmap::LightmapAtlas;
@@ -61,6 +61,7 @@ impl StereoConfig {
 pub struct StereoScene<'a> {
     pub world_tris: &'a [Tri],
     pub world_bvh: Option<&'a Bvh>,
+    pub world_bvh_cache: Option<&'a BvhTriCache>,
     pub extra_tris: &'a [Tri],
     pub extra_point_lights: &'a [PointLightSpec],
     pub extra_tri_light_masks: Option<&'a [u32]>,
@@ -77,7 +78,7 @@ pub struct StereoScene<'a> {
 
 /// Reusable half-width stereo renderer with cached inverse barrel-distortion LUT.
 pub struct StereoRenderer {
-    eye_fb: Option<Framebuffer>,
+    eye_fbs: Option<[Framebuffer; 2]>,
     lut_key: (usize, usize, u32, u32, u32),
     lut: Vec<u32>,
 }
@@ -91,7 +92,7 @@ impl Default for StereoRenderer {
 impl StereoRenderer {
     pub fn new() -> Self {
         Self {
-            eye_fb: None,
+            eye_fbs: None,
             lut_key: (0, 0, 0, 0, 0),
             lut: Vec::new(),
         }
@@ -112,11 +113,14 @@ impl StereoRenderer {
         }
         let eye_w = out_w / 2;
         let need_fb = self
-            .eye_fb
+            .eye_fbs
             .as_ref()
-            .is_none_or(|fb| fb.width != eye_w || fb.height != out_h);
+            .is_none_or(|[l, _]| l.width != eye_w || l.height != out_h);
         if need_fb {
-            self.eye_fb = Some(Framebuffer::new(eye_w, out_h));
+            self.eye_fbs = Some([
+                Framebuffer::new(eye_w, out_h),
+                Framebuffer::new(eye_w, out_h),
+            ]);
         }
 
         let use_warp = stereo.has_warp();
@@ -134,7 +138,6 @@ impl StereoRenderer {
             }
         }
 
-        // Clear trailing 1 px column if output width is odd.
         if out_w > eye_w * 2 {
             for y in 0..out_h {
                 out_color[y * out_w + eye_w * 2] = 0;
@@ -143,28 +146,20 @@ impl StereoRenderer {
 
         let (right, _, _) = scene.cam.basis();
         let half_ipd = stereo.ipd_m.clamp(0.0, 0.15) * 0.5;
-        let eye_fb = self.eye_fb.as_mut().unwrap();
-        let mut total_drawn = 0usize;
+        let [left_fb, right_fb] = self.eye_fbs.as_mut().unwrap();
 
-        for (eye_idx, sign) in [(-1.0_f32), 1.0_f32].into_iter().enumerate() {
-            let eye_cam = Camera {
-                pos: scene.cam.pos + right * (half_ipd * sign),
-                yaw: scene.cam.yaw,
-                pitch: scene.cam.pitch,
-                fov_y_rad: scene.cam.fov_y_rad,
-                near: scene.cam.near,
-            };
-
+        for (eye_fb, sign) in [(&mut *left_fb, -1.0_f32), (&mut *right_fb, 1.0_f32)] {
             eye_fb.set_time(scene.time_sec);
             eye_fb.clear_deferred(scene.cfg.fog_color);
             if !scene.cfg.debug_slivers
                 && let Some(sky) = scene.skybox
             {
+                let eye_pos = scene.cam.pos + right * (half_ipd * sign);
                 let sky_cam = Camera {
-                    pos: sky.origin + eye_cam.pos * sky.parallax,
-                    yaw: eye_cam.yaw + sky.yaw_speed * scene.time_sec,
-                    pitch: eye_cam.pitch,
-                    fov_y_rad: eye_cam.fov_y_rad,
+                    pos: sky.origin + eye_pos * sky.parallax,
+                    yaw: scene.cam.yaw + sky.yaw_speed * scene.time_sec,
+                    pitch: scene.cam.pitch,
+                    fov_y_rad: scene.cam.fov_y_rad,
                     near: 0.05,
                 };
                 let mut sky_cfg = *scene.cfg;
@@ -177,27 +172,47 @@ impl StereoRenderer {
                 eye_fb.capture_skybox_and_clear_depth();
             }
             eye_fb.set_flashlight(scene.flashlight);
-            total_drawn += eye_fb.draw_triangles_bvh_lightmapped_pvs(
-                scene.world_tris,
-                scene.world_bvh,
-                scene.textures,
-                scene.lightmap,
-                scene.pvs,
-                &eye_cam,
-                scene.cfg,
-            );
-            if !scene.shadow_decals.is_empty() {
-                eye_fb.draw_shadow_decals(scene.shadow_decals, &eye_cam, scene.cfg);
-            }
-            if !scene.extra_tris.is_empty() {
-                total_drawn += eye_fb.draw_triangles_with_point_lights(
-                    scene.extra_tris,
-                    scene.textures,
-                    &eye_cam,
-                    scene.cfg,
-                    scene.extra_point_lights,
-                    scene.extra_tri_light_masks,
-                );
+        }
+
+        let mut total_drawn = left_fb.draw_world_stereo(
+            right_fb,
+            scene.world_tris,
+            scene.world_bvh,
+            scene.world_bvh_cache,
+            scene.textures,
+            scene.lightmap,
+            scene.pvs,
+            scene.cam,
+            half_ipd,
+            scene.cfg,
+        );
+
+        for (eye_idx, (eye_fb, sign)) in
+            [(&mut *left_fb, -1.0_f32), (&mut *right_fb, 1.0_f32)]
+                .into_iter()
+                .enumerate()
+        {
+            if !scene.shadow_decals.is_empty() || !scene.extra_tris.is_empty() {
+                let eye_cam = Camera {
+                    pos: scene.cam.pos + right * (half_ipd * sign),
+                    yaw: scene.cam.yaw,
+                    pitch: scene.cam.pitch,
+                    fov_y_rad: scene.cam.fov_y_rad,
+                    near: scene.cam.near,
+                };
+                if !scene.shadow_decals.is_empty() {
+                    eye_fb.draw_shadow_decals(scene.shadow_decals, &eye_cam, scene.cfg);
+                }
+                if !scene.extra_tris.is_empty() {
+                    total_drawn += eye_fb.draw_triangles_with_point_lights(
+                        scene.extra_tris,
+                        scene.textures,
+                        &eye_cam,
+                        scene.cfg,
+                        scene.extra_point_lights,
+                        scene.extra_tri_light_masks,
+                    );
+                }
             }
 
             let dst_x0 = eye_idx * eye_w;
@@ -390,6 +405,7 @@ mod tests {
             &StereoScene {
                 world_tris: &tris,
                 world_bvh: None,
+                world_bvh_cache: None,
                 extra_tris: &[],
                 extra_point_lights: &[],
                 extra_tri_light_masks: None,
@@ -438,6 +454,7 @@ mod tests {
             &StereoScene {
                 world_tris: &tris,
                 world_bvh: None,
+                world_bvh_cache: None,
                 extra_tris: &[],
                 extra_point_lights: &[],
                 extra_tri_light_masks: None,

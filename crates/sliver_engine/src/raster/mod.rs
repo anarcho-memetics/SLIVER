@@ -392,6 +392,7 @@ pub struct Framebuffer {
     order_tmp: Vec<u64>,
     projected_bounds: Vec<TriBounds>,
     phase1_scratch: Vec<Phase1Scratch>,
+    stereo_scratch: Vec<StereoPhase1Scratch>,
     strip_hiz: Vec<BandHiZ>,
     strip_bins: Vec<Vec<u32>>,
     strip_trans_bins: Vec<Vec<u32>>,
@@ -481,6 +482,7 @@ impl Framebuffer {
                     trans_gouraud: Vec::new(),
                 })
                 .collect(),
+            stereo_scratch: Vec::new(),
             strip_hiz,
             strip_bins,
             strip_trans_bins,
@@ -712,6 +714,25 @@ impl Framebuffer {
             None,
             cam,
             cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_world_stereo(
+        &mut self,
+        right_fb: &mut Framebuffer,
+        tris: &[Tri],
+        bvh: Option<&Bvh>,
+        bvh_cache: Option<&BvhTriCache>,
+        textures: &[Texture],
+        lightmap: Option<&LightmapAtlas>,
+        pvs: Option<&PvsData>,
+        cam: &Camera,
+        half_ipd: f32,
+        cfg: &RenderConfig,
+    ) -> usize {
+        self.draw_world_stereo_inner(
+            right_fb, tris, bvh, bvh_cache, textures, lightmap, pvs, cam, half_ipd, cfg,
         )
     }
 }

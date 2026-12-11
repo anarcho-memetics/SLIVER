@@ -354,8 +354,12 @@ pub(super) fn scan_textured<
                     (0.0, 0.0, z0, None)
                 };
 
+                const SHORT_LIGHT_SPAN: usize = 8;
+                let flat_span_light =
+                    use_span_fl && !per_px_gouraud && remaining <= SHORT_LIGHT_SPAN;
+
                 let mut next_lm = None;
-                let mut lm_step = if use_span_fl {
+                let mut lm_step = if use_span_fl && !flat_span_light {
                     let (lm_rgb1, span_steps) = if remaining > SPAN_SIZE {
                         let (lmuz_n, lmvz_n, mut base1) = if LIGHTMAP {
                             let ln = lmuz + tri.dlmuz_dx * (SPAN_SIZE as f32);
@@ -449,7 +453,7 @@ pub(super) fn scan_textured<
                     let (dspec, next_s) = if remaining > SPAN_SIZE {
                         let s1 = eval_blinn_phong(end_x as f32 + 0.5, py, tri.nv, spec);
                         ((s1 - spec0) * INV_SPAN_SIZE, Some(s1))
-                    } else if chunk > 1 {
+                    } else if chunk > SHORT_LIGHT_SPAN {
                         let s1 = eval_blinn_phong((end_x - 1) as f32 + 0.5, py, tri.nv, spec);
                         ((s1 - spec0) * INV_STEPS[chunk - 1], None)
                     } else {
@@ -586,75 +590,126 @@ pub(super) fn scan_textured<
                     let mut cur_iz = iz;
                     let mut span_wrote = false;
 
-                    for (iz_cell, col_cell) in inv_z_slice.iter_mut().zip(color_slice.iter_mut()) {
-                        let (lr, lg, lb) = if per_px_gouraud {
-                            light_step.next_rgb()
+                    if flat_span_light {
+                        let (fr, fg, fb) = lm_rgb0;
+                        let s256 = if SPEC {
+                            (spec_fp >> 16).clamp(0, 256) as u32
                         } else {
-                            (0, 0, 0)
+                            0
                         };
-                        let (mr, mg, mb) = if use_span_fl {
-                            lm_step.next_rgb()
-                        } else {
-                            (0, 0, 0)
-                        };
-                        if cur_iz > *iz_cell {
-                            *iz_cell = cur_iz;
-                            span_wrote = true;
-                            if FOG && cur_iz <= fog.iz_far {
-                                *col_cell = fog.packed;
-                            } else {
-                                let texel = if POW2 {
-                                    let tx = ((u_fp >> uv_shift) as usize) & w_mask;
-                                    let ty = ((v_fp >> uv_shift) as usize) & h_mask;
-                                    pixels[((ty << w_shift) | tx) & px_mask]
+                        for (iz_cell, col_cell) in
+                            inv_z_slice.iter_mut().zip(color_slice.iter_mut())
+                        {
+                            if cur_iz > *iz_cell {
+                                *iz_cell = cur_iz;
+                                span_wrote = true;
+                                if FOG && cur_iz <= fog.iz_far {
+                                    *col_cell = fog.packed;
                                 } else {
-                                    let tx = ((u_fp >> 16) as i32).rem_euclid(tw_i32) as usize;
-                                    let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
-                                    pixels[ty * tw + tx]
-                                };
-                                let lit = if use_span_fl || per_px_gouraud {
-                                    let (fr, fg, fb) = if use_span_fl {
-                                        if per_px_gouraud {
-                                            (
-                                                (mr + lr).min(256),
-                                                (mg + lg).min(256),
-                                                (mb + lb).min(256),
-                                            )
-                                        } else {
-                                            (mr, mg, mb)
-                                        }
+                                    let texel = if POW2 {
+                                        let tx = ((u_fp >> uv_shift) as usize) & w_mask;
+                                        let ty = ((v_fp >> uv_shift) as usize) & h_mask;
+                                        pixels[((ty << w_shift) | tx) & px_mask]
                                     } else {
-                                        (lr, lg, lb)
+                                        let tx = ((u_fp >> 16) as i32).rem_euclid(tw_i32) as usize;
+                                        let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
+                                        pixels[ty * tw + tx]
                                     };
                                     let m = modulate_xrgb8888(texel, fr, fg, fb);
-                                    if SPEC {
-                                        let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                    let lit = if SPEC {
                                         add_specular_packed(m, s256, fr, fg, fb)
                                     } else {
                                         m
-                                    }
-                                } else {
-                                    let m = scale_packed(texel, shade256);
-                                    if SPEC {
-                                        let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
-                                        add_specular_packed(m, s256, shade256, shade256, shade256)
+                                    };
+                                    *col_cell = if FOG && cur_iz < fog.iz_near {
+                                        let t256 =
+                                            ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
+                                        lerp_packed(lit, fog.packed, t256.min(256))
                                     } else {
-                                        m
-                                    }
-                                };
-                                *col_cell = if FOG && cur_iz < fog.iz_near {
-                                    let t256 = ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
-                                    lerp_packed(lit, fog.packed, t256.min(256))
-                                } else {
-                                    lit
-                                };
+                                        lit
+                                    };
+                                }
                             }
+                            cur_iz += tri.diz_dx;
+                            u_fp = u_fp.wrapping_add(du_fp);
+                            v_fp = v_fp.wrapping_add(dv_fp);
                         }
-                        cur_iz += tri.diz_dx;
-                        u_fp = u_fp.wrapping_add(du_fp);
-                        v_fp = v_fp.wrapping_add(dv_fp);
-                        if SPEC {
-                            spec_fp = spec_fp.wrapping_add(dspec_fp);
+                    } else {
+                        for (iz_cell, col_cell) in
+                            inv_z_slice.iter_mut().zip(color_slice.iter_mut())
+                        {
+                            let (lr, lg, lb) = if per_px_gouraud {
+                                light_step.next_rgb()
+                            } else {
+                                (0, 0, 0)
+                            };
+                            let (mr, mg, mb) = if use_span_fl {
+                                lm_step.next_rgb()
+                            } else {
+                                (0, 0, 0)
+                            };
+                            if cur_iz > *iz_cell {
+                                *iz_cell = cur_iz;
+                                span_wrote = true;
+                                if FOG && cur_iz <= fog.iz_far {
+                                    *col_cell = fog.packed;
+                                } else {
+                                    let texel = if POW2 {
+                                        let tx = ((u_fp >> uv_shift) as usize) & w_mask;
+                                        let ty = ((v_fp >> uv_shift) as usize) & h_mask;
+                                        pixels[((ty << w_shift) | tx) & px_mask]
+                                    } else {
+                                        let tx = ((u_fp >> 16) as i32).rem_euclid(tw_i32) as usize;
+                                        let ty = ((v_fp >> 16) as i32).rem_euclid(th_i32) as usize;
+                                        pixels[ty * tw + tx]
+                                    };
+                                    let lit = if use_span_fl || per_px_gouraud {
+                                        let (fr, fg, fb) = if use_span_fl {
+                                            if per_px_gouraud {
+                                                (
+                                                    (mr + lr).min(256),
+                                                    (mg + lg).min(256),
+                                                    (mb + lb).min(256),
+                                                )
+                                            } else {
+                                                (mr, mg, mb)
+                                            }
+                                        } else {
+                                            (lr, lg, lb)
+                                        };
+                                        let m = modulate_xrgb8888(texel, fr, fg, fb);
+                                        if SPEC {
+                                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                            add_specular_packed(m, s256, fr, fg, fb)
+                                        } else {
+                                            m
+                                        }
+                                    } else {
+                                        let m = scale_packed(texel, shade256);
+                                        if SPEC {
+                                            let s256 = (spec_fp >> 16).clamp(0, 256) as u32;
+                                            add_specular_packed(
+                                                m, s256, shade256, shade256, shade256,
+                                            )
+                                        } else {
+                                            m
+                                        }
+                                    };
+                                    *col_cell = if FOG && cur_iz < fog.iz_near {
+                                        let t256 =
+                                            ((fog.iz_near - cur_iz) * fog.inv_iz_span) as u32;
+                                        lerp_packed(lit, fog.packed, t256.min(256))
+                                    } else {
+                                        lit
+                                    };
+                                }
+                            }
+                            cur_iz += tri.diz_dx;
+                            u_fp = u_fp.wrapping_add(du_fp);
+                            v_fp = v_fp.wrapping_add(dv_fp);
+                            if SPEC {
+                                spec_fp = spec_fp.wrapping_add(dspec_fp);
+                            }
                         }
                     }
                     if span_wrote {
