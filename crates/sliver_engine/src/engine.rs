@@ -233,7 +233,8 @@ impl Engine {
         let sliver_count = tag_slivers(&mut world_tris, THRESHOLDS[thresh_idx]);
         let collision_bvh = raycast::build_scene_bvh(&collision_tris);
         let world_bvh = raycast::build_scene_bvh(&world_tris);
-        let world_bvh_cache = BvhTriCache::build(&world_tris, &world_bvh);
+        let world_bvh_cache =
+            BvhTriCache::build_clustered(&world_tris, scene.clusters, pvs.as_ref());
 
         let eye_offset = Vec3::new(0.0, scene.eye_height - scene.walk_cfg.radius, 0.0);
         let walker = Walker::new(scene.walk_cfg, scene.body_start);
@@ -352,7 +353,8 @@ impl Engine {
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         self.collision_bvh = raycast::build_scene_bvh(&self.collision_tris);
         self.world_bvh = raycast::build_scene_bvh(&self.world_tris);
-        self.world_bvh_cache = BvhTriCache::build(&self.world_tris, &self.world_bvh);
+        self.world_bvh_cache =
+            BvhTriCache::build_clustered(&self.world_tris, None, self.pvs.as_ref());
     }
 
     pub fn toggle_fog(&mut self) {
@@ -407,7 +409,7 @@ impl Engine {
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
         self.collision_bvh = raycast::build_scene_bvh(&self.collision_tris);
         self.world_bvh = raycast::build_scene_bvh(&self.world_tris);
-        self.world_bvh_cache = BvhTriCache::build(&self.world_tris, &self.world_bvh);
+        self.world_bvh_cache = BvhTriCache::build_clustered(&self.world_tris, None, None);
         let spawn = if self.in_playground {
             Vec3::new(0.0, self.walk_cfg.radius, 25.0)
         } else {

@@ -1,6 +1,7 @@
 //! Binary `.slvg` v1 container primitives, IEEE CRC-32, `LightGraph`, and `BakedVertex` codecs.
 //! 100% safe Rust, zero external dependencies, little-endian wire format.
 
+use crate::cluster::{ClusterData, ClusterDesc};
 use crate::direct::BakedVertex;
 use crate::graph::LightGraph;
 use crate::lightmap::LightmapAtlas;
@@ -24,6 +25,7 @@ pub const CHUNK_BAKE: [u8; 4] = *b"BAKE";
 pub const CHUNK_BVHS: [u8; 4] = *b"BVHS";
 pub const CHUNK_LMAP: [u8; 4] = *b"LMAP";
 pub const CHUNK_PVS: [u8; 4] = *b"PVS ";
+pub const CHUNK_CLST: [u8; 4] = *b"CLST";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlvgError {
@@ -676,6 +678,91 @@ pub fn decode_pvs(bytes: &[u8]) -> Result<PvsData, SlvgError> {
     };
     pvs.validate().map_err(SlvgError::InvalidData)?;
     Ok(pvs)
+}
+
+const CLST_VERSION: u16 = 1;
+const CLST_DESC_BYTES: usize = 60;
+
+/// Encodes a validated `ClusterData` into the optional `CLST` chunk body.
+pub fn encode_clusters(data: &ClusterData) -> Result<Vec<u8>, SlvgError> {
+    data.validate(data.tri_order.len())
+        .map_err(SlvgError::InvalidData)?;
+    let cluster_count = u32::try_from(data.clusters.len())
+        .map_err(|_| SlvgError::InvalidData("too many clusters"))?;
+    let tri_count = u32::try_from(data.tri_order.len())
+        .map_err(|_| SlvgError::InvalidData("too many clustered triangles"))?;
+    let cap = 12 + data.clusters.len() * CLST_DESC_BYTES + data.tri_order.len() * 4;
+    let mut w = SlvgWriter::with_capacity(cap);
+    w.write_u16(CLST_VERSION);
+    w.write_u16(0);
+    w.write_u32(cluster_count);
+    w.write_u32(tri_count);
+    for c in &data.clusters {
+        w.write_f32_slice(&c.aabb_min);
+        w.write_f32_slice(&c.aabb_max);
+        w.write_f32_slice(&c.cone_apex);
+        w.write_f32_slice(&c.cone_axis);
+        w.write_f32(c.cone_cutoff_sq);
+        w.write_u32(c.tri_start);
+        w.write_u16(c.tri_count);
+        w.write_u16(c.flags);
+    }
+    w.write_u32_slice(&data.tri_order);
+    Ok(w.into_bytes())
+}
+
+/// Decodes and validates `ClusterData` from the optional `CLST` chunk body.
+pub fn decode_clusters(bytes: &[u8], expected_tris: usize) -> Result<ClusterData, SlvgError> {
+    let mut r = SlvgReader::new(bytes);
+    let version = r.read_u16()?;
+    if version != CLST_VERSION {
+        return Err(SlvgError::InvalidData("unsupported CLST version"));
+    }
+    let _reserved = r.read_u16()?;
+    let cluster_count = r.read_u32()? as usize;
+    let tri_count = r.read_u32()? as usize;
+    if tri_count != expected_tris {
+        return Err(SlvgError::InvalidData("CLST tri_count does not match GEOM"));
+    }
+    let min_desc = cluster_count
+        .checked_mul(CLST_DESC_BYTES)
+        .ok_or(SlvgError::UnexpectedEof)?;
+    let min_order = tri_count.checked_mul(4).ok_or(SlvgError::UnexpectedEof)?;
+    if r.remaining() < min_desc.saturating_add(min_order) {
+        return Err(SlvgError::UnexpectedEof);
+    }
+
+    let mut clusters = Vec::with_capacity(cluster_count);
+    for _ in 0..cluster_count {
+        let aabb_min = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let aabb_max = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let cone_apex = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let cone_axis = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let cone_cutoff_sq = r.read_f32()?;
+        let tri_start = r.read_u32()?;
+        let tri_count = r.read_u16()?;
+        let flags = r.read_u16()?;
+        clusters.push(ClusterDesc {
+            aabb_min,
+            aabb_max,
+            cone_apex,
+            cone_axis,
+            cone_cutoff_sq,
+            tri_start,
+            tri_count,
+            flags,
+        });
+    }
+    let tri_order = r.read_u32_vec(tri_count)?;
+    r.finish()?;
+
+    let data = ClusterData {
+        clusters,
+        tri_order,
+    };
+    data.validate(expected_tris)
+        .map_err(SlvgError::InvalidData)?;
+    Ok(data)
 }
 
 #[cfg(test)]

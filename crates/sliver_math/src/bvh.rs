@@ -188,6 +188,46 @@ impl Bvh {
         total
     }
 
+    /// Visits each leaf slice `&[u32]` potentially visible inside `frustum` with zero allocations.
+    pub fn query_frustum_leaves<F>(&self, frustum: &Frustum, mut on_leaf: F)
+    where
+        F: FnMut(&[u32]),
+    {
+        if self.nodes.is_empty() {
+            return;
+        }
+
+        let mut stack = [(0u32, 0u8); 64];
+        stack[0] = (0, frustum.initial_mask);
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (idx, mask) = stack[sp];
+            let node = &self.nodes[idx as usize];
+
+            let next_mask = if mask == 0 {
+                0
+            } else {
+                match frustum.test_aabb_masked(node.aabb(), mask) {
+                    (FrustumHit::Outside, _) => continue,
+                    (FrustumHit::Inside, _) => 0,
+                    (FrustumHit::Partial, m) => m,
+                }
+            };
+
+            if node.is_leaf() {
+                let start = node.right_or_first as usize;
+                let end = start + node.count as usize;
+                on_leaf(&self.prim_indices[start..end]);
+            } else {
+                stack[sp] = (node.right_or_first, next_mask);
+                stack[sp + 1] = (idx + 1, next_mask);
+                sp += 2;
+            }
+        }
+    }
+
     /// Clears `out` and appends primitive indices whose bounds intersect `(center, radius)`.
     pub fn query_sphere(&self, center: Vec3, radius: f32, out: &mut Vec<u32>) {
         out.clear();

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bounce;
+pub mod cluster;
 pub mod codec;
 pub mod direct;
 pub mod dynamic;

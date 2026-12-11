@@ -7,13 +7,14 @@ use crate::lighting::{GraphEnv, SceneLighting, demo_room_lights, lights_from_wad
 use crate::motion::ContactResponse;
 use crate::scene::{MaterialFlags, NO_TEX, SKY_TEX, Skybox3D, Texture, Tri};
 use crate::wad::WadDoor;
+use sliver_baker::cluster::{ClusterData, ClusterTriInput, DEFAULT_CLUSTER_TRIS, build_clusters};
 use sliver_baker::pvs::{PvsConfig, PvsData, PvsTriInput, bake_pvs};
 use sliver_baker::simplify::{SimplifyConfig, SimplifyTri, simplify_coplanar};
 use sliver_baker::slvg::{
-    CHUNK_BAKE, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_LMAP, CHUNK_META, CHUNK_PVS, CHUNK_TEXS,
-    SlvgArchive, SlvgArchiveWriter, SlvgError, SlvgReader, SlvgWriter, decode_baked_tris,
-    decode_light_graph, decode_lightmap, decode_pvs, encode_baked_tris, encode_light_graph,
-    encode_lightmap, encode_pvs,
+    CHUNK_BAKE, CHUNK_CLST, CHUNK_COLL, CHUNK_GEOM, CHUNK_LGPH, CHUNK_LMAP, CHUNK_META, CHUNK_PVS,
+    CHUNK_TEXS, SlvgArchive, SlvgArchiveWriter, SlvgError, SlvgReader, SlvgWriter,
+    decode_baked_tris, decode_clusters, decode_light_graph, decode_lightmap, decode_pvs,
+    encode_baked_tris, encode_clusters, encode_light_graph, encode_lightmap, encode_pvs,
 };
 use sliver_math::Vec3;
 use std::path::Path;
@@ -47,6 +48,7 @@ pub struct BakedScene {
     pub walk_cfg: WalkConfig,
     pub lighting: Option<SceneLighting>,
     pub pvs: Option<PvsData>,
+    pub clusters: Option<ClusterData>,
     pub doors: Vec<WadDoor>,
 }
 
@@ -127,6 +129,21 @@ impl BakedScene {
             bake_pvs(&pvs_tris, &pvs_seeds, PvsConfig::default())
         });
 
+        let clusters = (!world_tris.is_empty()).then(|| {
+            let cluster_inputs: Vec<ClusterTriInput> = world_tris
+                .iter()
+                .map(|t| ClusterTriInput {
+                    p: [
+                        [t.p0.x, t.p0.y, t.p0.z],
+                        [t.p1.x, t.p1.y, t.p1.z],
+                        [t.p2.x, t.p2.y, t.p2.z],
+                    ],
+                    two_sided: t.mat_flags.contains(MaterialFlags::TWO_SIDED),
+                })
+                .collect();
+            build_clusters(&cluster_inputs, DEFAULT_CLUSTER_TRIS)
+        });
+
         Self {
             name: world.name,
             collision_tris,
@@ -142,6 +159,7 @@ impl BakedScene {
             walk_cfg: world.walk_cfg,
             lighting,
             pvs,
+            clusters,
             doors: world.doors,
         }
     }
@@ -215,6 +233,9 @@ pub fn save_slvg(scene: &BakedScene) -> Result<Vec<u8>, SlvgError> {
     if let Some(pvs) = scene.pvs.as_ref() {
         let pvs_bytes = encode_pvs(pvs)?;
         aw.push_chunk(CHUNK_PVS, &pvs_bytes)?;
+    }
+    if let Some(clusters) = scene.clusters.as_ref() {
+        aw.push_chunk(CHUNK_CLST, &encode_clusters(clusters)?)?;
     }
     if !scene.doors.is_empty() {
         aw.push_chunk(CHUNK_DOOR, &encode_doors(&scene.doors)?)?;
@@ -315,6 +336,10 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         }
         None => Vec::new(),
     };
+    let clusters = match archive.chunk(CHUNK_CLST) {
+        Some(clst_bytes) => Some(decode_clusters(clst_bytes, world_tris.len())?),
+        None => None,
+    };
     let skybox = match archive.chunk(CHUNK_SKY3) {
         Some(sky_bytes) => Some(decode_skybox3d(sky_bytes)?),
         None => None,
@@ -335,6 +360,7 @@ pub fn load_slvg(bytes: &[u8]) -> Result<BakedScene, SlvgError> {
         walk_cfg: meta.walk_cfg,
         lighting,
         pvs,
+        clusters,
         doors,
     })
 }

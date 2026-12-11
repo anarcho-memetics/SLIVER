@@ -175,8 +175,18 @@ impl Framebuffer {
                 cam.near,
                 None,
             );
-            if active_cache.is_some() {
-                cached_cand_count = bvh.query_frustum_ranges(&frustum, &mut self.visible_ranges);
+            if let Some(cache) = active_cache {
+                cached_cand_count = if cache.has_clusters() {
+                    cache.query_frustum_cluster_ranges(
+                        &frustum,
+                        cam.pos,
+                        pvs,
+                        pvs_row,
+                        &mut self.visible_ranges,
+                    )
+                } else {
+                    bvh.query_frustum_ranges(&frustum, &mut self.visible_ranges)
+                };
             } else {
                 bvh.query_frustum(&frustum, &mut self.visible_indices);
             }
@@ -678,8 +688,20 @@ impl Framebuffer {
                 cam.near + apex_dz,
                 None,
             );
-            if active_cache.is_some() {
-                cached_cand_count = bvh.query_frustum_ranges(&frustum, &mut self.visible_ranges);
+            if let Some(cache) = active_cache {
+                cached_cand_count = if cache.has_clusters() {
+                    cache.query_frustum_cluster_ranges_stereo(
+                        &frustum,
+                        cam_l.pos,
+                        cam_r.pos,
+                        pvs,
+                        pvs_l,
+                        pvs_r,
+                        &mut self.visible_ranges,
+                    )
+                } else {
+                    bvh.query_frustum_ranges(&frustum, &mut self.visible_ranges)
+                };
             } else {
                 bvh.query_frustum(&frustum, &mut self.visible_indices);
             }
