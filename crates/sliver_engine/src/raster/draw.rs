@@ -1096,8 +1096,10 @@ impl Framebuffer {
         let drawn = drawn_l + drawn_r;
 
         if self.prof_enabled && drawn >= 200 {
-            let bin_ns = left_res.as_ref().map_or(0, |r| r.1) + right_res.as_ref().map_or(0, |r| r.1);
-            let p2_ns = left_res.as_ref().map_or(0, |r| r.2) + right_res.as_ref().map_or(0, |r| r.2);
+            let bin_ns =
+                left_res.as_ref().map_or(0, |r| r.1) + right_res.as_ref().map_or(0, |r| r.1);
+            let p2_ns =
+                left_res.as_ref().map_or(0, |r| r.2) + right_res.as_ref().map_or(0, |r| r.2);
             let merged_p2 = P2Stats::default();
             for res in [&left_res, &right_res].into_iter().flatten() {
                 merged_p2
