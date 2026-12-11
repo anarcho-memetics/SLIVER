@@ -9,6 +9,18 @@ pub(super) struct Phase1Scratch {
     pub(super) trans_gouraud: Vec<GouraudGrads>,
 }
 
+#[derive(Default)]
+pub(super) struct StereoPhase1Scratch {
+    pub(super) proj_l: Vec<ProjectedTri>,
+    pub(super) trans_l: Vec<ProjectedTri>,
+    pub(super) gouraud_l: Vec<GouraudGrads>,
+    pub(super) trans_gouraud_l: Vec<GouraudGrads>,
+    pub(super) proj_r: Vec<ProjectedTri>,
+    pub(super) trans_r: Vec<ProjectedTri>,
+    pub(super) gouraud_r: Vec<GouraudGrads>,
+    pub(super) trans_gouraud_r: Vec<GouraudGrads>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_cached_tri_into(
     slot: usize,
@@ -617,6 +629,714 @@ pub(super) fn process_tri_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_cached_tri_stereo_into(
+    slot: usize,
+    cache: &BvhTriCache,
+    tris: &[Tri],
+    p1: &Phase1Ctx<'_>,
+    pvs_r: Option<&[u64]>,
+    half_ipd: f32,
+    proj_l: &mut Vec<ProjectedTri>,
+    trans_l: &mut Vec<ProjectedTri>,
+    gouraud_l: &mut Vec<GouraudGrads>,
+    trans_gouraud_l: &mut Vec<GouraudGrads>,
+    proj_r: &mut Vec<ProjectedTri>,
+    trans_r: &mut Vec<ProjectedTri>,
+    gouraud_r: &mut Vec<GouraudGrads>,
+    trans_gouraud_r: &mut Vec<GouraudGrads>,
+    has_sky_l: &mut bool,
+    any_lit_l: &mut bool,
+    has_sky_r: &mut bool,
+    any_lit_r: &mut bool,
+) {
+    let hot = &cache.hot[slot];
+    let tri_idx = hot.orig_idx as usize;
+    let vis_l = p1
+        .pvs_row
+        .is_none_or(|row| PvsData::is_tri_visible(row, tri_idx));
+    let vis_r = pvs_r.is_none_or(|row| PvsData::is_tri_visible(row, tri_idx));
+    if !vis_l && !vis_r {
+        return;
+    }
+
+    let d_center = hot.raw_n.dot(p1.cam.pos - hot.p0);
+    let d_ipd = half_ipd * hot.raw_n.dot(p1.right);
+    let front_l = vis_l && (d_center - d_ipd) > 0.0;
+    let front_r = vis_r && (d_center + d_ipd) > 0.0;
+    if !front_l && !front_r {
+        return;
+    }
+
+    let vp0 = p1.cam.world_to_view(hot.p0, p1.right, p1.up, p1.forward);
+    let vp1 = p1.cam.world_to_view(hot.p1, p1.right, p1.up, p1.forward);
+    let vp2 = p1.cam.world_to_view(hot.p2, p1.right, p1.up, p1.forward);
+
+    let near = p1.cam.near;
+    let i0 = vp0.z >= near;
+    let i1 = vp1.z >= near;
+    let i2 = vp2.z >= near;
+    if !i0 && !i1 && !i2 {
+        return;
+    }
+
+    let (fast_l, fast_r) = if i0 && i1 && i2 {
+        let yz = match project_screen_yz(vp0, vp1, vp2, &p1.pctx) {
+            Some(yz) => yz,
+            None => return,
+        };
+        let gl = if front_l {
+            finish_screen_geom_x(
+                yz,
+                vp0.x + half_ipd,
+                vp1.x + half_ipd,
+                vp2.x + half_ipd,
+                &p1.pctx,
+            )
+        } else {
+            None
+        };
+        let gr = if front_r {
+            finish_screen_geom_x(
+                yz,
+                vp0.x - half_ipd,
+                vp1.x - half_ipd,
+                vp2.x - half_ipd,
+                &p1.pctx,
+            )
+        } else {
+            None
+        };
+        if gl.is_none() && gr.is_none() {
+            return;
+        }
+        (gl, gr)
+    } else {
+        (None, None)
+    };
+
+    let cold = &cache.cold[slot];
+    let is_sky_tri = cold.tex_id == SKY_TEX && !p1.cfg.debug_slivers;
+    let tex_id = if is_sky_tri {
+        if p1.use_sky_backdrop || p1.active_sky_tex.is_some() {
+            SKY_TEX
+        } else {
+            NO_TEX
+        }
+    } else if p1.cfg.textures_enabled
+        && !p1.cfg.debug_slivers
+        && cold.tex_id != NO_TEX
+        && (cold.tex_id as usize) < p1.textures.len()
+    {
+        cold.tex_id
+    } else {
+        NO_TEX
+    };
+
+    let blend = if is_sky_tri || p1.cfg.debug_slivers {
+        BlendMode::Opaque
+    } else if cold.mat_flags.contains(MaterialFlags::ADDITIVE) {
+        BlendMode::Additive
+    } else if cold.mat_flags.contains(MaterialFlags::TRANSLUCENT) || cold.opacity < 255 {
+        BlendMode::Translucent
+    } else if cold.mat_flags.contains(MaterialFlags::MASKED)
+        && tex_id != NO_TEX
+        && p1.textures[tex_id as usize].has_alpha
+    {
+        BlendMode::Masked
+    } else {
+        BlendMode::Opaque
+    };
+    let is_unlit = !p1.cfg.debug_slivers
+        && (cold.mat_flags.contains(MaterialFlags::UNLIT) || blend == BlendMode::Additive);
+    let opacity256 = u32::from(cold.opacity) + (u32::from(cold.opacity) >> 7);
+    if matches!(blend, BlendMode::Translucent | BlendMode::Additive) && opacity256 == 0 {
+        return;
+    }
+
+    let need_vlight = p1.cfg.vertex_lighting && !p1.cfg.debug_slivers && !is_sky_tri && !is_unlit;
+    let vlight = if need_vlight {
+        tris[tri_idx].vlight
+    } else {
+        [[0, 0, 0]; 3]
+    };
+    let has_vlight = vlight != [[0, 0, 0]; 3];
+    let use_lightmap = need_vlight && p1.has_lightmap && cold.lm_uv[0][0] >= 0.0;
+    let use_gouraud = if use_lightmap {
+        has_vlight
+    } else {
+        need_vlight
+    };
+    let use_specular = p1.cfg.specular_enabled
+        && !p1.cfg.debug_slivers
+        && !is_sky_tri
+        && !is_unlit
+        && cold.upward_spec;
+    let use_flashlight = (use_lightmap || use_gouraud) && p1.flashlight_enabled;
+    let n = cold.normal;
+    let nv = if use_specular || use_flashlight {
+        [n.dot(p1.right), n.dot(p1.up), n.dot(p1.forward)]
+    } else {
+        [0.0; 3]
+    };
+    let (shade256, solid_packed) = if tex_id == SKY_TEX {
+        (256, 0)
+    } else if is_sky_tri || is_unlit {
+        (256, pack_rgb(cold.color[0], cold.color[1], cold.color[2]))
+    } else if use_gouraud || use_lightmap {
+        let solid = if tex_id == NO_TEX {
+            pack_rgb(cold.color[0], cold.color[1], cold.color[2])
+        } else {
+            0
+        };
+        (256, solid)
+    } else if tex_id != NO_TEX {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        let light_norm = (cold.light as f32) / 255.0;
+        let sector_scale = 0.22 + 0.78 * light_norm;
+        let dir_shade = (0.74 + 0.08 * (n.y * 0.5 + 0.5) + 0.18 * ndotl).min(1.0);
+        let s256 = ((sector_scale * dir_shade * 256.0).round() as u32).clamp(0, 256);
+        (s256, 0)
+    } else {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        let hemi = 0.40 + 0.12 * (n.y * 0.5 + 0.5);
+        let shade = (hemi + 0.48 * ndotl).min(1.0);
+        let lit = if p1.cfg.debug_slivers {
+            if cold.is_sliver {
+                scale_rgb([250, 42, 68], 0.65 + 0.35 * ndotl)
+            } else {
+                scale_rgb([112, 128, 146], shade)
+            }
+        } else {
+            scale_rgb(cold.color, shade)
+        };
+        (256, pack_rgb(lit[0], lit[1], lit[2]))
+    };
+
+    let (du_scroll, dv_scroll) = if cold.mat_flags.contains(MaterialFlags::SCROLL_UV)
+        && !p1.cfg.debug_slivers
+        && cold.tex_id != NO_TEX
+        && cold.tex_id != SKY_TEX
+        && (cold.tex_id as usize) < p1.textures.len()
+    {
+        let t = &p1.textures[cold.tex_id as usize];
+        let [sx, sy] = if cold.scroll_uv == [0, 0] {
+            [8i8, 0i8]
+        } else {
+            cold.scroll_uv
+        };
+        let su = (f32::from(sx) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.width as f32;
+        let sv = (f32::from(sy) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.height as f32;
+        (su, sv)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let uvs = if du_scroll != 0.0 || dv_scroll != 0.0 {
+        [
+            [cold.uv0[0] + du_scroll, cold.uv0[1] + dv_scroll],
+            [cold.uv1[0] + du_scroll, cold.uv1[1] + dv_scroll],
+            [cold.uv2[0] + du_scroll, cold.uv2[1] + dv_scroll],
+        ]
+    } else {
+        [cold.uv0, cold.uv1, cold.uv2]
+    };
+    let rgbs = if use_gouraud && has_vlight {
+        [
+            vlight_to_f32(vlight[0]),
+            vlight_to_f32(vlight[1]),
+            vlight_to_f32(vlight[2]),
+        ]
+    } else {
+        [[0.0; 3]; 3]
+    };
+
+    let style = TriStyle {
+        tex_id,
+        shade256,
+        solid_packed,
+        allow_fog: !is_sky_tri,
+        use_gouraud,
+        use_lightmap,
+        use_specular,
+        use_flashlight,
+        pl_mask: 0,
+        blend,
+        opacity256,
+        nv,
+    };
+
+    let is_trans = matches!(blend, BlendMode::Translucent | BlendMode::Additive);
+    if i0 && i1 && i2 {
+        if let Some(geom) = fast_l {
+            let (tp, tg) = if is_trans {
+                (trans_l, trans_gouraud_l)
+            } else {
+                (proj_l, gouraud_l)
+            };
+            let proj = finish_project_tri(
+                geom,
+                [vp0.z, vp1.z, vp2.z],
+                uvs,
+                cold.lm_uv,
+                rgbs,
+                &p1.pctx,
+                style,
+                tg,
+            );
+            if tex_id == SKY_TEX {
+                *has_sky_l = true;
+            }
+            if !is_unlit {
+                *any_lit_l = true;
+            }
+            tp.push(proj);
+        }
+        if let Some(geom) = fast_r {
+            let (tp, tg) = if is_trans {
+                (trans_r, trans_gouraud_r)
+            } else {
+                (proj_r, gouraud_r)
+            };
+            let proj = finish_project_tri(
+                geom,
+                [vp0.z, vp1.z, vp2.z],
+                uvs,
+                cold.lm_uv,
+                rgbs,
+                &p1.pctx,
+                style,
+                tg,
+            );
+            if tex_id == SKY_TEX {
+                *has_sky_r = true;
+            }
+            if !is_unlit {
+                *any_lit_r = true;
+            }
+            tp.push(proj);
+        }
+    } else {
+        let v0 = ClipVert {
+            pos: vp0,
+            uv: uvs[0],
+            lm_uv: cold.lm_uv[0],
+            rgb: rgbs[0],
+        };
+        let v1 = ClipVert {
+            pos: vp1,
+            uv: uvs[1],
+            lm_uv: cold.lm_uv[1],
+            rgb: rgbs[1],
+        };
+        let v2 = ClipVert {
+            pos: vp2,
+            uv: uvs[2],
+            lm_uv: cold.lm_uv[2],
+            rgb: rgbs[2],
+        };
+        let (clipped, count) = clip_near(v0, v1, v2, near);
+        let (tp_l, tg_l) = if is_trans {
+            (trans_l, trans_gouraud_l)
+        } else {
+            (proj_l, gouraud_l)
+        };
+        let (tp_r, tg_r) = if is_trans {
+            (trans_r, trans_gouraud_r)
+        } else {
+            (proj_r, gouraud_r)
+        };
+        for c in &clipped[..count] {
+            if front_l {
+                let mut cl = *c;
+                cl.0.pos.x += half_ipd;
+                cl.1.pos.x += half_ipd;
+                cl.2.pos.x += half_ipd;
+                if let Some(proj) = project_tri(cl.0, cl.1, cl.2, &p1.pctx, style, tg_l) {
+                    if tex_id == SKY_TEX {
+                        *has_sky_l = true;
+                    }
+                    if !is_unlit {
+                        *any_lit_l = true;
+                    }
+                    tp_l.push(proj);
+                }
+            }
+            if front_r {
+                let mut cr = *c;
+                cr.0.pos.x -= half_ipd;
+                cr.1.pos.x -= half_ipd;
+                cr.2.pos.x -= half_ipd;
+                if let Some(proj) = project_tri(cr.0, cr.1, cr.2, &p1.pctx, style, tg_r) {
+                    if tex_id == SKY_TEX {
+                        *has_sky_r = true;
+                    }
+                    if !is_unlit {
+                        *any_lit_r = true;
+                    }
+                    tp_r.push(proj);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_tri_stereo_into(
+    tri_idx: usize,
+    tri: &Tri,
+    p1: &Phase1Ctx<'_>,
+    pvs_r: Option<&[u64]>,
+    half_ipd: f32,
+    proj_l: &mut Vec<ProjectedTri>,
+    trans_l: &mut Vec<ProjectedTri>,
+    gouraud_l: &mut Vec<GouraudGrads>,
+    trans_gouraud_l: &mut Vec<GouraudGrads>,
+    proj_r: &mut Vec<ProjectedTri>,
+    trans_r: &mut Vec<ProjectedTri>,
+    gouraud_r: &mut Vec<GouraudGrads>,
+    trans_gouraud_r: &mut Vec<GouraudGrads>,
+    has_sky_l: &mut bool,
+    any_lit_l: &mut bool,
+    has_sky_r: &mut bool,
+    any_lit_r: &mut bool,
+) {
+    let vis_l = p1
+        .pvs_row
+        .is_none_or(|row| PvsData::is_tri_visible(row, tri_idx));
+    let vis_r = pvs_r.is_none_or(|row| PvsData::is_tri_visible(row, tri_idx));
+    if !vis_l && !vis_r {
+        return;
+    }
+
+    let raw_n = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0);
+    let d_center = raw_n.dot(p1.cam.pos - tri.p0);
+    let d_ipd = half_ipd * raw_n.dot(p1.right);
+    let front_l = vis_l && (d_center - d_ipd) > 0.0;
+    let front_r = vis_r && (d_center + d_ipd) > 0.0;
+    if !front_l && !front_r {
+        return;
+    }
+
+    let vp0 = p1.cam.world_to_view(tri.p0, p1.right, p1.up, p1.forward);
+    let vp1 = p1.cam.world_to_view(tri.p1, p1.right, p1.up, p1.forward);
+    let vp2 = p1.cam.world_to_view(tri.p2, p1.right, p1.up, p1.forward);
+
+    let near = p1.cam.near;
+    let i0 = vp0.z >= near;
+    let i1 = vp1.z >= near;
+    let i2 = vp2.z >= near;
+    if !i0 && !i1 && !i2 {
+        return;
+    }
+
+    let (fast_l, fast_r) = if i0 && i1 && i2 {
+        let yz = match project_screen_yz(vp0, vp1, vp2, &p1.pctx) {
+            Some(yz) => yz,
+            None => return,
+        };
+        let gl = if front_l {
+            finish_screen_geom_x(
+                yz,
+                vp0.x + half_ipd,
+                vp1.x + half_ipd,
+                vp2.x + half_ipd,
+                &p1.pctx,
+            )
+        } else {
+            None
+        };
+        let gr = if front_r {
+            finish_screen_geom_x(
+                yz,
+                vp0.x - half_ipd,
+                vp1.x - half_ipd,
+                vp2.x - half_ipd,
+                &p1.pctx,
+            )
+        } else {
+            None
+        };
+        if gl.is_none() && gr.is_none() {
+            return;
+        }
+        (gl, gr)
+    } else {
+        (None, None)
+    };
+
+    let is_sky_tri = tri.tex_id == SKY_TEX && !p1.cfg.debug_slivers;
+    let tex_id = if is_sky_tri {
+        if p1.use_sky_backdrop || p1.active_sky_tex.is_some() {
+            SKY_TEX
+        } else {
+            NO_TEX
+        }
+    } else if p1.cfg.textures_enabled
+        && !p1.cfg.debug_slivers
+        && tri.tex_id != NO_TEX
+        && (tri.tex_id as usize) < p1.textures.len()
+    {
+        tri.tex_id
+    } else {
+        NO_TEX
+    };
+
+    let blend = if is_sky_tri || p1.cfg.debug_slivers {
+        BlendMode::Opaque
+    } else if tri.mat_flags.contains(MaterialFlags::ADDITIVE) {
+        BlendMode::Additive
+    } else if tri.mat_flags.contains(MaterialFlags::TRANSLUCENT) || tri.opacity < 255 {
+        BlendMode::Translucent
+    } else if tri.mat_flags.contains(MaterialFlags::MASKED)
+        && tex_id != NO_TEX
+        && p1.textures[tex_id as usize].has_alpha
+    {
+        BlendMode::Masked
+    } else {
+        BlendMode::Opaque
+    };
+    let is_unlit = !p1.cfg.debug_slivers
+        && (tri.mat_flags.contains(MaterialFlags::UNLIT) || blend == BlendMode::Additive);
+    let opacity256 = u32::from(tri.opacity) + (u32::from(tri.opacity) >> 7);
+    if matches!(blend, BlendMode::Translucent | BlendMode::Additive) && opacity256 == 0 {
+        return;
+    }
+
+    let has_vlight = tri.vlight != [[0, 0, 0]; 3];
+    let use_lightmap = p1.cfg.vertex_lighting
+        && !p1.cfg.debug_slivers
+        && !is_sky_tri
+        && !is_unlit
+        && p1.has_lightmap
+        && tri.lm_uv[0][0] >= 0.0;
+    let use_gouraud = if use_lightmap {
+        has_vlight
+    } else {
+        p1.cfg.vertex_lighting && !p1.cfg.debug_slivers && !is_sky_tri && !is_unlit
+    };
+    let raw_len2 = raw_n.dot(raw_n);
+    let use_specular = p1.cfg.specular_enabled
+        && !p1.cfg.debug_slivers
+        && !is_sky_tri
+        && !is_unlit
+        && raw_n.y > 0.0
+        && raw_n.y * raw_n.y > 0.49 * raw_len2;
+    let use_flashlight = (use_lightmap || use_gouraud) && p1.flashlight_enabled;
+    let need_flat_shade =
+        tex_id != SKY_TEX && !is_sky_tri && !is_unlit && !use_gouraud && !use_lightmap;
+    let n = if (use_specular || use_flashlight || need_flat_shade) && raw_len2 > 0.0 {
+        raw_n * (1.0 / raw_len2.sqrt())
+    } else {
+        Vec3::ZERO
+    };
+    let nv = if use_specular || use_flashlight {
+        [n.dot(p1.right), n.dot(p1.up), n.dot(p1.forward)]
+    } else {
+        [0.0; 3]
+    };
+    let (shade256, solid_packed) = if tex_id == SKY_TEX {
+        (256, 0)
+    } else if is_sky_tri || is_unlit {
+        (256, pack_rgb(tri.color[0], tri.color[1], tri.color[2]))
+    } else if use_gouraud || use_lightmap {
+        let solid = if tex_id == NO_TEX {
+            pack_rgb(tri.color[0], tri.color[1], tri.color[2])
+        } else {
+            0
+        };
+        (256, solid)
+    } else if tex_id != NO_TEX {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        let light_norm = (tri.light as f32) / 255.0;
+        let sector_scale = 0.22 + 0.78 * light_norm;
+        let dir_shade = (0.74 + 0.08 * (n.y * 0.5 + 0.5) + 0.18 * ndotl).min(1.0);
+        let s256 = ((sector_scale * dir_shade * 256.0).round() as u32).clamp(0, 256);
+        (s256, 0)
+    } else {
+        let ndotl = n.dot(p1.cfg.light_dir).max(0.0);
+        let hemi = 0.40 + 0.12 * (n.y * 0.5 + 0.5);
+        let shade = (hemi + 0.48 * ndotl).min(1.0);
+        let lit = if p1.cfg.debug_slivers {
+            if tri.is_sliver {
+                scale_rgb([250, 42, 68], 0.65 + 0.35 * ndotl)
+            } else {
+                scale_rgb([112, 128, 146], shade)
+            }
+        } else {
+            scale_rgb(tri.color, shade)
+        };
+        (256, pack_rgb(lit[0], lit[1], lit[2]))
+    };
+
+    let (du_scroll, dv_scroll) = if tri.mat_flags.contains(MaterialFlags::SCROLL_UV)
+        && !p1.cfg.debug_slivers
+        && tri.tex_id != NO_TEX
+        && tri.tex_id != SKY_TEX
+        && (tri.tex_id as usize) < p1.textures.len()
+    {
+        let t = &p1.textures[tri.tex_id as usize];
+        let [sx, sy] = if tri.scroll_uv == [0, 0] {
+            [8i8, 0i8]
+        } else {
+            tri.scroll_uv
+        };
+        let su = (f32::from(sx) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.width as f32;
+        let sv = (f32::from(sy) * (1.0 / 32.0) * p1.time_sec).rem_euclid(1.0) * t.height as f32;
+        (su, sv)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let uvs = if du_scroll != 0.0 || dv_scroll != 0.0 {
+        [
+            [tri.uv0[0] + du_scroll, tri.uv0[1] + dv_scroll],
+            [tri.uv1[0] + du_scroll, tri.uv1[1] + dv_scroll],
+            [tri.uv2[0] + du_scroll, tri.uv2[1] + dv_scroll],
+        ]
+    } else {
+        [tri.uv0, tri.uv1, tri.uv2]
+    };
+    let rgbs = if use_gouraud && has_vlight {
+        [
+            vlight_to_f32(tri.vlight[0]),
+            vlight_to_f32(tri.vlight[1]),
+            vlight_to_f32(tri.vlight[2]),
+        ]
+    } else {
+        [[0.0; 3]; 3]
+    };
+
+    let style = TriStyle {
+        tex_id,
+        shade256,
+        solid_packed,
+        allow_fog: !is_sky_tri,
+        use_gouraud,
+        use_lightmap,
+        use_specular,
+        use_flashlight,
+        pl_mask: 0,
+        blend,
+        opacity256,
+        nv,
+    };
+
+    let is_trans = matches!(blend, BlendMode::Translucent | BlendMode::Additive);
+    if i0 && i1 && i2 {
+        if let Some(geom) = fast_l {
+            let (tp, tg) = if is_trans {
+                (trans_l, trans_gouraud_l)
+            } else {
+                (proj_l, gouraud_l)
+            };
+            let proj = finish_project_tri(
+                geom,
+                [vp0.z, vp1.z, vp2.z],
+                uvs,
+                tri.lm_uv,
+                rgbs,
+                &p1.pctx,
+                style,
+                tg,
+            );
+            if tex_id == SKY_TEX {
+                *has_sky_l = true;
+            }
+            if !is_unlit {
+                *any_lit_l = true;
+            }
+            tp.push(proj);
+        }
+        if let Some(geom) = fast_r {
+            let (tp, tg) = if is_trans {
+                (trans_r, trans_gouraud_r)
+            } else {
+                (proj_r, gouraud_r)
+            };
+            let proj = finish_project_tri(
+                geom,
+                [vp0.z, vp1.z, vp2.z],
+                uvs,
+                tri.lm_uv,
+                rgbs,
+                &p1.pctx,
+                style,
+                tg,
+            );
+            if tex_id == SKY_TEX {
+                *has_sky_r = true;
+            }
+            if !is_unlit {
+                *any_lit_r = true;
+            }
+            tp.push(proj);
+        }
+    } else {
+        let v0 = ClipVert {
+            pos: vp0,
+            uv: uvs[0],
+            lm_uv: tri.lm_uv[0],
+            rgb: rgbs[0],
+        };
+        let v1 = ClipVert {
+            pos: vp1,
+            uv: uvs[1],
+            lm_uv: tri.lm_uv[1],
+            rgb: rgbs[1],
+        };
+        let v2 = ClipVert {
+            pos: vp2,
+            uv: uvs[2],
+            lm_uv: tri.lm_uv[2],
+            rgb: rgbs[2],
+        };
+        let (clipped, count) = clip_near(v0, v1, v2, near);
+        let (tp_l, tg_l) = if is_trans {
+            (trans_l, trans_gouraud_l)
+        } else {
+            (proj_l, gouraud_l)
+        };
+        let (tp_r, tg_r) = if is_trans {
+            (trans_r, trans_gouraud_r)
+        } else {
+            (proj_r, gouraud_r)
+        };
+        for c in &clipped[..count] {
+            if front_l {
+                let mut cl = *c;
+                cl.0.pos.x += half_ipd;
+                cl.1.pos.x += half_ipd;
+                cl.2.pos.x += half_ipd;
+                if let Some(proj) = project_tri(cl.0, cl.1, cl.2, &p1.pctx, style, tg_l) {
+                    if tex_id == SKY_TEX {
+                        *has_sky_l = true;
+                    }
+                    if !is_unlit {
+                        *any_lit_l = true;
+                    }
+                    tp_l.push(proj);
+                }
+            }
+            if front_r {
+                let mut cr = *c;
+                cr.0.pos.x -= half_ipd;
+                cr.1.pos.x -= half_ipd;
+                cr.2.pos.x -= half_ipd;
+                if let Some(proj) = project_tri(cr.0, cr.1, cr.2, &p1.pctx, style, tg_r) {
+                    if tex_id == SKY_TEX {
+                        *has_sky_r = true;
+                    }
+                    if !is_unlit {
+                        *any_lit_r = true;
+                    }
+                    tp_r.push(proj);
+                }
+            }
+        }
+    }
+}
+
 /// Fills the strip bins with triangle indices sorted by `key`. `sort_iz` is a sum of positive
 /// reciprocals, so its raw bits order the same way as its value.
 pub(super) fn bin_in_depth_order<const EXACT_SORT: bool>(
@@ -722,6 +1442,117 @@ pub(super) fn bin_in_depth_order<const EXACT_SORT: bool>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScreenYz {
+    iz0: f32,
+    iz1: f32,
+    iz2: f32,
+    sy0: f32,
+    sy1: f32,
+    sy2: f32,
+    min_yf: f32,
+    max_yf: f32,
+    min_y: usize,
+    max_y: usize,
+}
+
+#[inline(always)]
+fn project_screen_yz(vp0: Vec3, vp1: Vec3, vp2: Vec3, ctx: &ProjCtx) -> Option<ScreenYz> {
+    let iz0 = 1.0 / vp0.z;
+    let iz1 = 1.0 / vp1.z;
+    let iz2 = 1.0 / vp2.z;
+
+    let sy0 = ctx.cy - vp0.y * iz0 * ctx.focal;
+    let sy1 = ctx.cy - vp1.y * iz1 * ctx.focal;
+    let sy2 = ctx.cy - vp2.y * iz2 * ctx.focal;
+
+    let min_yf = sy0.min(sy1).min(sy2);
+    let max_yf = sy0.max(sy1).max(sy2);
+    if max_yf < 0.5 || min_yf > ctx.hf - 0.5 {
+        return None;
+    }
+
+    let min_y = (min_yf - 0.5).ceil().max(0.0) as usize;
+    let max_y = ((max_yf - 0.5).floor() as usize).min(ctx.height - 1);
+    if min_y > max_y {
+        return None;
+    }
+
+    Some(ScreenYz {
+        iz0,
+        iz1,
+        iz2,
+        sy0,
+        sy1,
+        sy2,
+        min_yf,
+        max_yf,
+        min_y,
+        max_y,
+    })
+}
+
+#[inline(always)]
+fn finish_screen_geom_x(
+    yz: ScreenYz,
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    ctx: &ProjCtx,
+) -> Option<ScreenGeom> {
+    let sx0 = ctx.cx + x0 * yz.iz0 * ctx.focal;
+    let sx1 = ctx.cx + x1 * yz.iz1 * ctx.focal;
+    let sx2 = ctx.cx + x2 * yz.iz2 * ctx.focal;
+
+    let area = edge(sx0, yz.sy0, sx1, yz.sy1, sx2, yz.sy2);
+    if area <= 0.0 || area.is_nan() {
+        return None;
+    }
+
+    let min_xf = sx0.min(sx1).min(sx2);
+    let max_xf = sx0.max(sx1).max(sx2);
+    if max_xf < 0.5 || min_xf > ctx.wf - 0.5 {
+        return None;
+    }
+
+    let min_x = (min_xf - 0.5).ceil().max(0.0) as usize;
+    let max_x = ((max_xf - 0.5).floor() as usize).min(ctx.width - 1);
+    if min_x > max_x {
+        return None;
+    }
+    if min_x == max_x && yz.min_y == yz.max_y {
+        let px = min_x as f32 + 0.5;
+        let py = yz.min_y as f32 + 0.5;
+        if edge(sx1, yz.sy1, sx2, yz.sy2, px, py) < -1e-5
+            || edge(sx2, yz.sy2, sx0, yz.sy0, px, py) < -1e-5
+            || edge(sx0, yz.sy0, sx1, yz.sy1, px, py) < -1e-5
+        {
+            return None;
+        }
+    }
+
+    Some(ScreenGeom {
+        iz0: yz.iz0,
+        iz1: yz.iz1,
+        iz2: yz.iz2,
+        sx0,
+        sy0: yz.sy0,
+        sx1,
+        sy1: yz.sy1,
+        sx2,
+        sy2: yz.sy2,
+        area,
+        min_xf,
+        max_xf,
+        min_yf: yz.min_yf,
+        max_yf: yz.max_yf,
+        min_x,
+        max_x,
+        min_y: yz.min_y,
+        max_y: yz.max_y,
+    })
+}
+
 #[inline(always)]
 pub(super) fn project_screen_geom(
     vp0: Vec3,
@@ -729,69 +1560,8 @@ pub(super) fn project_screen_geom(
     vp2: Vec3,
     ctx: &ProjCtx,
 ) -> Option<ScreenGeom> {
-    let iz0 = 1.0 / vp0.z;
-    let iz1 = 1.0 / vp1.z;
-    let iz2 = 1.0 / vp2.z;
-
-    let sx0 = ctx.cx + vp0.x * iz0 * ctx.focal;
-    let sy0 = ctx.cy - vp0.y * iz0 * ctx.focal;
-    let sx1 = ctx.cx + vp1.x * iz1 * ctx.focal;
-    let sy1 = ctx.cy - vp1.y * iz1 * ctx.focal;
-    let sx2 = ctx.cx + vp2.x * iz2 * ctx.focal;
-    let sy2 = ctx.cy - vp2.y * iz2 * ctx.focal;
-
-    let area = edge(sx0, sy0, sx1, sy1, sx2, sy2);
-    if area <= 0.0 || area.is_nan() {
-        return None;
-    }
-
-    let min_xf = sx0.min(sx1).min(sx2);
-    let max_xf = sx0.max(sx1).max(sx2);
-    let min_yf = sy0.min(sy1).min(sy2);
-    let max_yf = sy0.max(sy1).max(sy2);
-
-    if max_xf < 0.5 || min_xf > ctx.wf - 0.5 || max_yf < 0.5 || min_yf > ctx.hf - 0.5 {
-        return None;
-    }
-
-    let min_x = (min_xf - 0.5).ceil().max(0.0) as usize;
-    let max_x = ((max_xf - 0.5).floor() as usize).min(ctx.width - 1);
-    let min_y = (min_yf - 0.5).ceil().max(0.0) as usize;
-    let max_y = ((max_yf - 0.5).floor() as usize).min(ctx.height - 1);
-    if min_x > max_x || min_y > max_y {
-        return None;
-    }
-    if min_x == max_x && min_y == max_y {
-        let px = min_x as f32 + 0.5;
-        let py = min_y as f32 + 0.5;
-        if edge(sx1, sy1, sx2, sy2, px, py) < -1e-5
-            || edge(sx2, sy2, sx0, sy0, px, py) < -1e-5
-            || edge(sx0, sy0, sx1, sy1, px, py) < -1e-5
-        {
-            return None;
-        }
-    }
-
-    Some(ScreenGeom {
-        iz0,
-        iz1,
-        iz2,
-        sx0,
-        sy0,
-        sx1,
-        sy1,
-        sx2,
-        sy2,
-        area,
-        min_xf,
-        max_xf,
-        min_yf,
-        max_yf,
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-    })
+    let yz = project_screen_yz(vp0, vp1, vp2, ctx)?;
+    finish_screen_geom_x(yz, vp0.x, vp1.x, vp2.x, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
