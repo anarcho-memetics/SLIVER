@@ -692,7 +692,27 @@ pub(super) fn bake_point_light_lm_tri(
             if dist_sq > max_extrap_sq {
                 continue;
             }
-            let sample_p = safe_chart_sample_pos(&chart, nv, u, v, dist_sq, min_edge_d2, w);
+            let mut sample_p = safe_chart_sample_pos(&chart, nv, u, v, dist_sq, min_edge_d2, w);
+            // Margin/edge luxels: prefer the exact planar extrapolation so coplanar neighbour
+            // charts sample the same continuous function (no brightness seam at shared edges).
+            // Fall back to the inset in-triangle sample when the extension is occluded (corners).
+            let mut extrap_lit = false;
+            if dist_sq > 0.0 || min_edge_d2 < 0.0009 {
+                let pe = [
+                    chart.t_axis[0] * u + chart.b_axis[0] * v + nv[0] * chart.plane_d,
+                    chart.t_axis[1] * u + chart.b_axis[1] * v + nv[1] * chart.plane_d,
+                    chart.t_axis[2] * u + chart.b_axis[2] * v + nv[2] * chart.plane_d,
+                ];
+                let ro = [
+                    pe[0] + nv[0] * 0.02,
+                    pe[1] + nv[1] * 0.02,
+                    pe[2] + nv[2] * 0.02,
+                ];
+                if bvh.has_line_of_sight(ro, samples[0]) {
+                    sample_p = pe;
+                    extrap_lit = true;
+                }
+            }
             let sx = pl.pos.x - sample_p[0];
             let sy = pl.pos.y - sample_p[1];
             let sz = pl.pos.z - sample_p[2];
@@ -723,7 +743,7 @@ pub(super) fn bake_point_light_lm_tri(
             scratch.strength[cell] = strength;
             scratch.ray_orig[cell] = ray_orig;
             let interior_bit = if dist_sq == 0.0 { 4u8 } else { 0u8 };
-            if bvh.has_line_of_sight(ray_orig, samples[0]) {
+            if extrap_lit || bvh.has_line_of_sight(ray_orig, samples[0]) {
                 scratch.vis[cell] = 2 | interior_bit;
                 any_lit = true;
             } else {
