@@ -265,6 +265,8 @@ pub(super) fn build_point_light_samples(pos: Vec3, bvh: &Bvh) -> ([[f32; 3]; 5],
 pub(super) struct PointLmScratch {
     /// 0 = skipped/unreachable, bits 0..2: 1 = occluded, 2 = lit; bit 2 (4): interior luxel.
     pub(super) vis: Vec<u8>,
+    /// Per-luxel shadow coverage in `[0, 1]` (binary or RGSS) before the penumbra filter.
+    pub(super) vis_f: Vec<f32>,
     pub(super) strength: Vec<f32>,
     pub(super) ray_orig: Vec<[f32; 3]>,
 }
@@ -670,6 +672,8 @@ pub(super) fn bake_point_light_lm_tri(
     let total = cw * ch;
     scratch.vis.clear();
     scratch.vis.resize(total, 0);
+    scratch.vis_f.clear();
+    scratch.vis_f.resize(total, 0.0);
     scratch.strength.clear();
     scratch.strength.resize(total, 0.0);
     scratch.ray_orig.clear();
@@ -740,11 +744,10 @@ pub(super) fn bake_point_light_lm_tri(
     };
     let has_shadow_edge = any_blocked;
 
-    // Pass 2: emit uniform luxels directly; refine with 2x2 RGSS only on interior shadow edges.
+    // Pass 2a: per-luxel coverage; refine with 2x2 RGSS only on interior shadow edges.
     for dy in dy0..=dy1 {
         let v = chart.v_at_ly0 + dy as f32 * chart.step_v;
         let row = dy * cw;
-        let lm_row = (chart.ly0 + dy) * lm_w;
 
         for dx in dx0..=dx1 {
             let cell = row + dx;
@@ -787,6 +790,49 @@ pub(super) fn bake_point_light_lm_tri(
                     }
                 }
                 (hits as f32) * 0.2
+            };
+
+            scratch.vis_f[cell] = vis;
+        }
+    }
+
+    // Pass 2b: 3x3 tent filter on coverage so shadow edges get a smooth penumbra instead of
+    // a luxel staircase. Missing neighbours (outside the chart) reuse the centre value.
+    for dy in dy0..=dy1 {
+        let row = dy * cw;
+        let lm_row = (chart.ly0 + dy) * lm_w;
+        for dx in dx0..=dx1 {
+            let cell = row + dx;
+            if scratch.vis[cell] == 0 {
+                continue;
+            }
+            let strength = scratch.strength[cell];
+            let centre = scratch.vis_f[cell];
+            let vis = if has_shadow_edge {
+                let mut acc = 0.0f32;
+                let mut wsum = 0.0f32;
+                for oy in -1isize..=1 {
+                    for ox in -1isize..=1 {
+                        let nx = dx as isize + ox;
+                        let ny = dy as isize + oy;
+                        let w = ((2 - ox.abs()) * (2 - oy.abs())) as f32;
+                        let val = if nx >= 0
+                            && ny >= 0
+                            && (nx as usize) < cw
+                            && (ny as usize) < ch
+                            && scratch.vis[ny as usize * cw + nx as usize] != 0
+                        {
+                            scratch.vis_f[ny as usize * cw + nx as usize]
+                        } else {
+                            centre
+                        };
+                        acc += w * val;
+                        wsum += w;
+                    }
+                }
+                acc / wsum
+            } else {
+                centre
             };
 
             if vis > 0.0 {
