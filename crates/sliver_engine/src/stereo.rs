@@ -187,10 +187,9 @@ impl StereoRenderer {
             scene.cfg,
         );
 
-        for (eye_idx, (eye_fb, sign)) in
-            [(&mut *left_fb, -1.0_f32), (&mut *right_fb, 1.0_f32)]
-                .into_iter()
-                .enumerate()
+        for (eye_idx, (eye_fb, sign)) in [(&mut *left_fb, -1.0_f32), (&mut *right_fb, 1.0_f32)]
+            .into_iter()
+            .enumerate()
         {
             if !scene.shadow_decals.is_empty() || !scene.extra_tris.is_empty() {
                 let eye_cam = Camera {
