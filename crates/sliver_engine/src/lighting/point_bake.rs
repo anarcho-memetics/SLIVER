@@ -267,6 +267,8 @@ pub(super) struct PointLmScratch {
     pub(super) vis: Vec<u8>,
     /// Per-luxel shadow coverage in `[0, 1]` (binary or RGSS) before the penumbra filter.
     pub(super) vis_f: Vec<f32>,
+    /// Padded (2 luxels per side) coverage cache used by the penumbra filter; `NaN` = unknown.
+    pub(super) pad: Vec<f32>,
     pub(super) strength: Vec<f32>,
     pub(super) ray_orig: Vec<[f32; 3]>,
 }
@@ -333,6 +335,50 @@ pub(super) fn tri_uv2d_closest(p: [f32; 2], tri: [[f32; 2]; 3]) -> (f32, f32, [f
         }
     }
     (best_d2, best_d2, best_w)
+}
+
+/// Binary shadow coverage of a luxel position outside a chart box (planar extension of the
+/// triangle), used only to feed the penumbra filter across triangle borders.
+/// Returns `NaN` when the position is not usable (out of range, back-facing, wall-adjacent).
+#[allow(clippy::too_many_arguments)]
+fn ring_coverage(
+    chart: &TriChart,
+    nv: [f32; 3],
+    u: f32,
+    v: f32,
+    light_pos: [f32; 3],
+    light_range_sq: f32,
+    bvh: &Bvh,
+    sample0: [f32; 3],
+) -> f32 {
+    let pe = [
+        chart.t_axis[0] * u + chart.b_axis[0] * v + nv[0] * chart.plane_d,
+        chart.t_axis[1] * u + chart.b_axis[1] * v + nv[1] * chart.plane_d,
+        chart.t_axis[2] * u + chart.b_axis[2] * v + nv[2] * chart.plane_d,
+    ];
+    let to_l = [
+        light_pos[0] - pe[0],
+        light_pos[1] - pe[1],
+        light_pos[2] - pe[2],
+    ];
+    let d2 = to_l[0] * to_l[0] + to_l[1] * to_l[1] + to_l[2] * to_l[2];
+    if d2 >= light_range_sq || nv[0] * to_l[0] + nv[1] * to_l[1] + nv[2] * to_l[2] <= 0.0 {
+        return f32::NAN;
+    }
+    let ro = [
+        pe[0] + nv[0] * 0.02,
+        pe[1] + nv[1] * 0.02,
+        pe[2] + nv[2] * 0.02,
+    ];
+    if bvh.has_line_of_sight(ro, sample0) {
+        return 1.0;
+    }
+    let dir = [sample0[0] - ro[0], sample0[1] - ro[1], sample0[2] - ro[2]];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    match bvh.closest_hit(ro, dir, 1e-4, 1.0 - 1e-4) {
+        Some(t) if t * len >= EXTRAP_WALL_DIST => 0.0,
+        _ => f32::NAN,
+    }
 }
 
 /// Blockers closer than this to an extended margin luxel are treated as adjacent walls, not shadows.
@@ -837,7 +883,23 @@ pub(super) fn bake_point_light_lm_tri(
     }
 
     // Pass 2b: 5x5 tent filter on coverage so shadow edges get a smooth penumbra instead of
-    // a luxel staircase. Missing neighbours (outside the chart) reuse the centre value.
+    // a luxel staircase. Neighbours outside the chart box are ray-tested on the planar extension
+    // (only for charts that contain a shadow edge) so the filter is not truncated at triangle
+    // borders; unusable neighbours reuse the centre value.
+    let pw = cw + 4;
+    if has_shadow_edge {
+        scratch.pad.clear();
+        scratch.pad.resize(pw * (ch + 4), f32::NAN);
+        for dy in 0..ch {
+            for dx in 0..cw {
+                let c = dy * cw + dx;
+                if scratch.vis[c] != 0 {
+                    scratch.pad[(dy + 2) * pw + dx + 2] = scratch.vis_f[c];
+                }
+            }
+        }
+    }
+    let pl_pos = [pl.pos.x, pl.pos.y, pl.pos.z];
     for dy in dy0..=dy1 {
         let row = dy * cw;
         let lm_row = (chart.ly0 + dy) * lm_w;
@@ -856,16 +918,28 @@ pub(super) fn bake_point_light_lm_tri(
                         let nx = dx as isize + ox;
                         let ny = dy as isize + oy;
                         let w = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
-                        let val = if nx >= 0
-                            && ny >= 0
-                            && (nx as usize) < cw
-                            && (ny as usize) < ch
-                            && scratch.vis[ny as usize * cw + nx as usize] != 0
-                        {
-                            scratch.vis_f[ny as usize * cw + nx as usize]
-                        } else {
-                            centre
-                        };
+                        let pidx = (ny + 2) as usize * pw + (nx + 2) as usize;
+                        let mut val = scratch.pad[pidx];
+                        let inside = nx >= 0 && ny >= 0 && (nx as usize) < cw && (ny as usize) < ch;
+                        if val.is_nan() && !inside {
+                            let u = chart.u_at_lx0 + nx as f32 * chart.step_u;
+                            let v = chart.v_at_ly0 + ny as f32 * chart.step_v;
+                            val = ring_coverage(
+                                &chart,
+                                nv,
+                                u,
+                                v,
+                                pl_pos,
+                                pl_range_sq,
+                                bvh,
+                                samples[0],
+                            );
+                            // Cache even NaN results as "checked" by using a sentinel of -1.
+                            scratch.pad[pidx] = if val.is_nan() { -1.0 } else { val };
+                        }
+                        if val.is_nan() || val < 0.0 {
+                            val = centre;
+                        }
                         acc += w * val;
                         wsum += w;
                     }
