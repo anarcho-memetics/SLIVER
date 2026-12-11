@@ -283,6 +283,16 @@ impl SceneLighting {
                 _ => RadiosityMode::Combined,
             };
         }
+        #[allow(unused_mut)]
+        let mut lm_cfg = LightmapConfig::default();
+        // Offline knob: world meters per luxel (e.g. `SLIVER_LUXEL=0.075` for 4x luxel density).
+        #[cfg(not(test))]
+        if let Some(v) = std::env::var("SLIVER_LUXEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            lm_cfg.luxel_size = v.clamp(0.04, 0.5);
+        }
         #[cfg(not(test))]
         let rad_t0 = std::time::Instant::now();
         let (atlas, rad_stats) = bake_lightmap_atlas_radiosity(
@@ -294,7 +304,7 @@ impl SceneLighting {
             sky_bvh.as_ref(),
             lights,
             bake_cfg,
-            LightmapConfig::default(),
+            lm_cfg,
             rad_cfg,
         );
         #[cfg(not(test))]
