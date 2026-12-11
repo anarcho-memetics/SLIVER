@@ -796,7 +796,7 @@ pub(super) fn bake_point_light_lm_tri(
         }
     }
 
-    // Pass 2b: 3x3 tent filter on coverage so shadow edges get a smooth penumbra instead of
+    // Pass 2b: 5x5 tent filter on coverage so shadow edges get a smooth penumbra instead of
     // a luxel staircase. Missing neighbours (outside the chart) reuse the centre value.
     for dy in dy0..=dy1 {
         let row = dy * cw;
@@ -811,11 +811,11 @@ pub(super) fn bake_point_light_lm_tri(
             let vis = if has_shadow_edge {
                 let mut acc = 0.0f32;
                 let mut wsum = 0.0f32;
-                for oy in -1isize..=1 {
-                    for ox in -1isize..=1 {
+                for oy in -2isize..=2 {
+                    for ox in -2isize..=2 {
                         let nx = dx as isize + ox;
                         let ny = dy as isize + oy;
-                        let w = ((2 - ox.abs()) * (2 - oy.abs())) as f32;
+                        let w = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
                         let val = if nx >= 0
                             && ny >= 0
                             && (nx as usize) < cw
