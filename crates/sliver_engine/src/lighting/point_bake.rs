@@ -335,6 +335,9 @@ pub(super) fn tri_uv2d_closest(p: [f32; 2], tri: [[f32; 2]; 3]) -> (f32, f32, [f
     (best_d2, best_d2, best_w)
 }
 
+/// Blockers closer than this to an extended margin luxel are treated as adjacent walls, not shadows.
+const EXTRAP_WALL_DIST: f32 = 0.5;
+
 /// Zero-BVH sample position strictly inside the triangle (exact planar in interior, inset near edges/gutters).
 #[inline]
 pub(super) fn safe_chart_sample_pos(
@@ -697,6 +700,7 @@ pub(super) fn bake_point_light_lm_tri(
             // charts sample the same continuous function (no brightness seam at shared edges).
             // Fall back to the inset in-triangle sample when the extension is occluded (corners).
             let mut extrap_lit = false;
+            let mut extrap_shadow = false;
             if dist_sq > 0.0 || min_edge_d2 < 0.0009 {
                 let pe = [
                     chart.t_axis[0] * u + chart.b_axis[0] * v + nv[0] * chart.plane_d,
@@ -711,6 +715,22 @@ pub(super) fn bake_point_light_lm_tri(
                 if bvh.has_line_of_sight(ro, samples[0]) {
                     sample_p = pe;
                     extrap_lit = true;
+                } else {
+                    // Blocked extension: a nearby blocker means the extension pokes into a wall
+                    // (keep the inset in-triangle sample); a distant one is a real occluder, so
+                    // the margin luxel must be shadowed too or the shadow edge jumps at the border.
+                    let dir = [
+                        samples[0][0] - ro[0],
+                        samples[0][1] - ro[1],
+                        samples[0][2] - ro[2],
+                    ];
+                    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+                    if let Some(t) = bvh.closest_hit(ro, dir, 1e-4, 1.0 - 1e-4)
+                        && t * len >= EXTRAP_WALL_DIST
+                    {
+                        sample_p = pe;
+                        extrap_shadow = true;
+                    }
                 }
             }
             let sx = pl.pos.x - sample_p[0];
@@ -743,7 +763,7 @@ pub(super) fn bake_point_light_lm_tri(
             scratch.strength[cell] = strength;
             scratch.ray_orig[cell] = ray_orig;
             let interior_bit = if dist_sq == 0.0 { 4u8 } else { 0u8 };
-            if extrap_lit || bvh.has_line_of_sight(ray_orig, samples[0]) {
+            if extrap_lit || (!extrap_shadow && bvh.has_line_of_sight(ray_orig, samples[0])) {
                 scratch.vis[cell] = 2 | interior_bit;
                 any_lit = true;
             } else {
