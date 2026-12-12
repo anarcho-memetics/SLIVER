@@ -17,6 +17,7 @@ pub(super) fn prepare_point_light_lm_bake(
     node_grid: &NodeGrid,
     compute_hybrid_gi: bool,
     scratch_cands: &mut Vec<u32>,
+    view: (Vec3, Vec3),
 ) -> (CachedPointLight, Option<PendingPointBake>) {
     let mut affected_doors = Vec::new();
     let mut sweep_boxes = Vec::new();
@@ -48,7 +49,11 @@ pub(super) fn prepare_point_light_lm_bake(
             }
             let c = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
             let d = c - pl.pos;
-            sorted.push((d.dot(d), idx_u32));
+            // Bake what the player can see first: triangles behind the camera are deferred
+            // (4x distance penalty) so the lit area appears where the player is looking.
+            let behind = (c - view.0).dot(view.1) < 0.0;
+            let priority = if behind { d.dot(d) * 4.0 } else { d.dot(d) };
+            sorted.push((priority, idx_u32));
         }
         sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let cands: Vec<u32> = sorted.into_iter().map(|(_, i)| i).collect();

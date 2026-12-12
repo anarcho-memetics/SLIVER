@@ -436,13 +436,10 @@ fn blit_framebuffer(
         dst.copy_from_slice(src);
         return;
     }
-    
+
     // 2x fast path: duplicates each pixel horizontally and copies the whole vertical row
     if dst_w == src_w * 2 && dst_h == src_h * 2 {
-        for (sy, dst_pair) in dst[..dst_w * dst_h]
-            .chunks_exact_mut(dst_w * 2)
-            .enumerate()
-        {
+        for (sy, dst_pair) in dst[..dst_w * dst_h].chunks_exact_mut(dst_w * 2).enumerate() {
             let (row0, row1) = dst_pair.split_at_mut(dst_w);
             let src_row = &src[sy * src_w..(sy + 1) * src_w];
             for (&px, out2) in src_row.iter().zip(row0.chunks_exact_mut(2)) {

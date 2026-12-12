@@ -571,7 +571,7 @@ impl SceneLighting {
 
         self.probe_epoch = self.probe_epoch.wrapping_add(1);
         self.gi.update_reach_map(&self.graph, cam_pos);
-        self.sync_point_lights(render_tris, world_bvh, cam_pos);
+        self.sync_point_lights(render_tris, world_bvh, cam_pos, cam_fwd);
 
         // Lightmapped scenes evaluate the flashlight analytically per 16 px span in `raster.rs`.
         // `tri.vlight` carries reactive Global Illumination bounce on top of the static lightmap.

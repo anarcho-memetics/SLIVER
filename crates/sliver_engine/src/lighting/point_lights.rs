@@ -180,6 +180,7 @@ impl SceneLighting {
         render_tris: &mut [Tri],
         world_bvh: &sliver_math::Bvh,
         cam_pos: Vec3,
+        cam_fwd: Vec3,
     ) {
         if let Some((lm_w, lm_h)) = self.lightmap.as_ref().map(|lm| (lm.width, lm.height)) {
             let door_lm_dirty = std::mem::take(&mut self.gi.door_lm_dirty);
@@ -372,6 +373,7 @@ impl SceneLighting {
                         &self.gi.node_grid,
                         self.gi_mode == GiMode::Hybrid,
                         &mut self.scratch_cands,
+                        (cam_pos, cam_fwd),
                     );
                     self.cached_points.push(entry);
                     if let Some(job) = pending {
@@ -468,6 +470,7 @@ impl SceneLighting {
                     &self.gi.node_grid,
                     self.gi_mode == GiMode::Hybrid,
                     &mut self.scratch_cands,
+                    (cam_pos, cam_fwd),
                 );
                 new_cached.push(entry);
                 if let Some(job) = pending {
