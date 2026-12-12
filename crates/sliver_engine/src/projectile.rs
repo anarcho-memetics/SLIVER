@@ -150,6 +150,7 @@ struct Flash {
 pub struct ProjectileSystem {
     shots: Vec<Shot>,
     flashes: Vec<Flash>,
+    recent_impacts: Vec<(Vec3, Vec3)>,
     cooldown: f32,
     scratch: Vec<(f32, PointLightSpec, Option<[f32; SHADOW_CUBE_TEXELS]>)>,
 }
@@ -165,6 +166,7 @@ impl ProjectileSystem {
         Self {
             shots: Vec::with_capacity(MAX_SHOTS),
             flashes: Vec::with_capacity(MAX_FLASHES),
+            recent_impacts: Vec::with_capacity(MAX_SHOTS),
             cooldown: 0.0,
             scratch: Vec::with_capacity(MAX_SHOTS + MAX_FLASHES),
         }
@@ -173,6 +175,7 @@ impl ProjectileSystem {
     pub fn clear(&mut self) {
         self.shots.clear();
         self.flashes.clear();
+        self.recent_impacts.clear();
         self.cooldown = 0.0;
     }
 
@@ -182,6 +185,16 @@ impl ProjectileSystem {
 
     pub fn flash_count(&self) -> usize {
         self.flashes.len()
+    }
+
+    /// Iterates over active in-flight projectiles as `(position, velocity)`.
+    pub fn active_shots(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.shots.iter().map(|s| (s.pos, s.vel))
+    }
+
+    /// Drains recent projectile impacts as `(impact_pos, incoming_unit_dir)`.
+    pub fn drain_impacts(&mut self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.recent_impacts.drain(..)
     }
 
     fn push_flash(&mut self, flash: Flash) {
@@ -203,11 +216,22 @@ impl ProjectileSystem {
 
     /// Fires a projectile if the weapon cooldown allows it. `dir` must be a unit vector.
     pub fn try_fire(&mut self, kind: ProjectileKind, origin: Vec3, dir: Vec3) -> bool {
-        if self.cooldown > 0.0 || self.shots.len() >= MAX_SHOTS {
+        if self.cooldown > 0.0 {
+            return false;
+        }
+        if !self.spawn_shot(kind, origin, dir) {
+            return false;
+        }
+        self.cooldown = kind.spec().cooldown;
+        true
+    }
+
+    /// Spawns a projectile ignoring the player's weapon cooldown (used by AI agents).
+    pub fn spawn_shot(&mut self, kind: ProjectileKind, origin: Vec3, dir: Vec3) -> bool {
+        if self.shots.len() >= MAX_SHOTS {
             return false;
         }
         let spec = kind.spec();
-        self.cooldown = spec.cooldown;
         self.shots.push(Shot {
             kind,
             pos: origin,
@@ -255,13 +279,16 @@ impl ProjectileSystem {
             if dist > 1e-6 {
                 let dir = step * (1.0 / dist);
                 if let Some((t, normal)) = cast(s.pos, dir, dist) {
-                    impact = Some(s.pos + dir * t + normal * IMPACT_OFFSET);
+                    impact = Some((s.pos + dir * t + normal * IMPACT_OFFSET, dir));
                     remove = true;
                 } else {
                     s.pos = s.pos + step;
                 }
             }
-            if let Some(pos) = impact {
+            if let Some((pos, dir)) = impact {
+                if self.recent_impacts.len() < MAX_SHOTS {
+                    self.recent_impacts.push((pos, dir));
+                }
                 self.push_flash(Flash {
                     pos,
                     color: spec.light_color,

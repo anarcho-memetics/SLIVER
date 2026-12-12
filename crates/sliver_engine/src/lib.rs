@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod collision;
+pub mod companion;
 pub mod controller;
 pub mod engine;
 pub mod entity;

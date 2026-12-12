@@ -126,6 +126,12 @@ impl App {
             KeyCode::KeyX => {
                 println!("Weapon: {}", self.engine.cycle_weapon());
             }
+            KeyCode::KeyB => {
+                println!("Companion: {}", self.engine.toggle_companion());
+            }
+            KeyCode::Tab => {
+                println!("Camera: {}", self.engine.toggle_bot_cam());
+            }
             KeyCode::KeyG => {
                 if let Some((count, name)) = self.engine.drop_test_light() {
                     println!("Dynamic light #{count} ({name})");
@@ -449,7 +455,7 @@ fn blit_framebuffer(
         for (sy, dst_pair) in dst[..dst_w * dst_h].chunks_exact_mut(dst_w * 2).enumerate() {
             let (row0, row1) = dst_pair.split_at_mut(dst_w);
             let src_row = &src[sy * src_w..(sy + 1) * src_w];
-            for (&px, out2) in src_row.iter().zip(row0.chunks_exact_mut(2)) {
+            for (&px, out2) in src_row.iter().zip(row0.as_chunks_mut::<2>().0) {
                 out2[0] = px;
                 out2[1] = px;
             }
@@ -576,7 +582,7 @@ fn main() {
     engine.stereo.enabled = start_sbs;
 
     println!(
-        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | I GI mode | Esc quit"
+        "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | Z fire | X weapon | B companion | Tab bot cam | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | I GI mode | Esc quit"
     );
 
     let event_loop = EventLoop::new().expect("Failed to create event loop");

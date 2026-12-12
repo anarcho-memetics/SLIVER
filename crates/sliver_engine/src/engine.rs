@@ -1,3 +1,4 @@
+use crate::companion::{Companion, spawn_companion_entity};
 use crate::controller::{WalkConfig, Walker};
 use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWorld, Transform};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
@@ -178,6 +179,9 @@ pub struct Engine {
     dynamic_tri_light_masks: Vec<u32>,
     projectiles: ProjectileSystem,
     weapon: ProjectileKind,
+    companion: Option<Companion>,
+    bot_cam: bool,
+    footstep_noise_timer: f32,
     /// Transient projectile/flash lights for this frame (world pass + entity pass).
     projectile_lights: Vec<PointLightSpec>,
     projectile_light_shadows: Vec<Option<[f32; SHADOW_CUBE_TEXELS]>>,
@@ -295,6 +299,9 @@ impl Engine {
             dynamic_tri_light_masks: Vec::with_capacity(256),
             projectiles: ProjectileSystem::new(),
             weapon: ProjectileKind::Fireball,
+            companion: None,
+            bot_cam: false,
+            footstep_noise_timer: 0.0,
             projectile_lights: Vec::with_capacity(MAX_WORLD_LIGHTS),
             projectile_light_shadows: Vec::with_capacity(MAX_WORLD_LIGHTS),
             shadow_decals: Vec::with_capacity(16),
@@ -416,6 +423,8 @@ impl Engine {
         lighting.bind_doors(&self.entities);
         self.lighting = Some(lighting);
         self.projectiles.clear();
+        self.companion = None;
+        self.bot_cam = false;
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
@@ -654,7 +663,17 @@ impl Engine {
         } else {
             fwd
         };
-        self.projectiles.try_fire(self.weapon, origin, dir)
+        let fired = self.projectiles.try_fire(self.weapon, origin, dir);
+        if fired && let Some(comp) = self.companion.as_mut() {
+            comp.hear_noise(
+                self.cam.pos,
+                20.0,
+                &self.collision_bvh,
+                &self.collision_tris,
+            );
+            comp.observe_player_fire(self.weapon, target);
+        }
+        fired
     }
 
     /// Cycles `BULLET -> FIREBALL -> MISSILE` and returns the new weapon name.
@@ -664,7 +683,76 @@ impl Engine {
     }
 
     pub fn trigger_nearby_door(&mut self) -> bool {
-        self.entities.trigger_nearest_door(self.cam.pos, 4.0)
+        let ok = self.entities.trigger_nearest_door(self.cam.pos, 4.0);
+        if ok && let Some(comp) = self.companion.as_mut() {
+            comp.hear_noise(
+                self.cam.pos,
+                15.0,
+                &self.collision_bvh,
+                &self.collision_tris,
+            );
+        }
+        ok
+    }
+
+    /// Spawns (in front of the player) or hides the AI companion.
+    pub fn toggle_companion(&mut self) -> &'static str {
+        let (_, _, fwd) = self.cam.basis();
+        let flat_fwd = Vec3::new(fwd.x, 0.0, fwd.z);
+        let dir = if flat_fwd.len() > 1e-4 {
+            flat_fwd.normalize()
+        } else {
+            Vec3::new(0.0, 0.0, -1.0)
+        };
+        let want_dist = 2.6;
+        let dist = raycast::raycast_bvh(
+            &self.collision_bvh,
+            &self.collision_tris,
+            self.walker.pos,
+            dir,
+            want_dist,
+        )
+        .map_or(want_dist, |(_, hit)| {
+            (hit.t - self.walk_cfg.radius - 0.15).max(0.8)
+        });
+        let spawn_pos = self.walker.pos + dir * dist;
+
+        if let Some(comp) = self.companion.as_mut() {
+            if comp.active {
+                comp.active = false;
+                self.bot_cam = false;
+                if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
+                    e.visible = false;
+                }
+                return "OFF";
+            }
+            comp.reset_at(spawn_pos, self.walker.pos);
+            if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
+                e.visible = true;
+                e.transform = comp.transform();
+            }
+            return "ON";
+        }
+
+        let eid = spawn_companion_entity(&mut self.entities, spawn_pos);
+        let eye_h = self.eye_offset.y + self.walk_cfg.radius;
+        let mut comp = Companion::new(eid, self.walk_cfg, eye_h, spawn_pos);
+        comp.reset_at(spawn_pos, self.walker.pos);
+        if let Some(e) = self.entities.entities.get_mut(eid) {
+            e.transform = comp.transform();
+        }
+        self.companion = Some(comp);
+        "ON"
+    }
+
+    /// Switches the render camera between the player and the AI companion's eyes.
+    pub fn toggle_bot_cam(&mut self) -> &'static str {
+        if self.companion.as_ref().is_some_and(|c| c.active) {
+            self.bot_cam = !self.bot_cam;
+        } else {
+            self.bot_cam = false;
+        }
+        if self.bot_cam { "BOT" } else { "PLAYER" }
     }
 
     /// Advances physics and renders one frame (mono or SBS) into `self.framebuffer()`.
@@ -799,6 +887,66 @@ impl Engine {
                     landing_speed: self.walker.last_landing_speed,
                 },
             );
+
+            if let Some(comp) = self.companion.as_mut()
+                && comp.active
+            {
+                if self.walker.just_jumped {
+                    comp.observe_player_jump();
+                }
+                if self.walker.last_landing_speed > 1.5 {
+                    let r = (self.walker.last_landing_speed * 2.5).clamp(4.0, 12.0);
+                    comp.hear_noise(
+                        self.walker.pos,
+                        r,
+                        &self.collision_bvh,
+                        &self.collision_tris,
+                    );
+                }
+                if self.walker.grounded && speed > 1.2 {
+                    self.footstep_noise_timer -= STEP;
+                    if self.footstep_noise_timer <= 0.0 {
+                        let (interval, radius) = if self.walker.sprinting {
+                            (0.28, 11.0)
+                        } else {
+                            (0.45, 4.0)
+                        };
+                        self.footstep_noise_timer = interval;
+                        comp.hear_noise(
+                            self.walker.pos,
+                            radius,
+                            &self.collision_bvh,
+                            &self.collision_tris,
+                        );
+                    }
+                } else {
+                    self.footstep_noise_timer = 0.0;
+                }
+                let graph = self.lighting.as_ref().map(|l| &l.graph);
+                comp.tick(
+                    STEP,
+                    self.walker.pos,
+                    self.walker.pos + self.eye_offset,
+                    self.walker.sprinting,
+                    &self.collision_bvh,
+                    &self.collision_tris,
+                    &self.entities,
+                    graph,
+                );
+                if comp.take_door_request() {
+                    self.entities.trigger_nearest_door(comp.walker.pos, 2.8);
+                }
+            }
+        }
+        if let Some(comp) = self.companion.as_mut()
+            && comp.active
+        {
+            if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
+                e.transform = comp.transform();
+            }
+            if let Some((kind, origin, dir)) = comp.take_ready_fire() {
+                self.projectiles.spawn_shot(kind, origin, dir);
+            }
         }
         let phys_ms = t_phys.elapsed().as_secs_f32() * 1000.0;
 
@@ -817,6 +965,18 @@ impl Engine {
             });
         }
 
+        // Feed in-flight projectiles and recent impacts to the AI companion.
+        if let Some(comp) = self.companion.as_mut()
+            && comp.active
+        {
+            for (pos, vel) in self.projectiles.active_shots() {
+                comp.observe_projectile(pos, vel, &self.collision_bvh, &self.collision_tris);
+            }
+            for (impact_pos, dir) in self.projectiles.drain_impacts() {
+                comp.observe_impact(impact_pos, dir, &self.collision_bvh, &self.collision_tris);
+            }
+        }
+
         // Interpolate between the last two physics ticks to avoid 1-vs-2 tick stutter at 60 FPS.
         let alpha = (self.step_acc / STEP).clamp(0.0, 1.0);
         let body_pos = self.prev_body_pos + (self.walker.pos - self.prev_body_pos) * alpha;
@@ -829,12 +989,32 @@ impl Engine {
         let (curr_yaw, curr_pitch) = self.bob.angles();
         let bob_yaw = prev_yaw + (curr_yaw - prev_yaw) * alpha;
         let bob_pitch = prev_pitch + (curr_pitch - prev_pitch) * alpha;
-        let render_cam = Camera {
-            pos: self.cam.pos,
-            yaw: self.cam.yaw + bob_yaw,
-            pitch: (self.cam.pitch + bob_pitch).clamp(-1.45, 1.45),
-            fov_y_rad: self.cam.fov_y_rad,
-            near: self.cam.near,
+        let (render_cam, hiding_bot_id) = if self.bot_cam
+            && let Some(comp) = self.companion.as_ref()
+            && comp.active
+        {
+            let fwd = comp.forward_dir();
+            (
+                Camera {
+                    pos: comp.eye_pos() + fwd * 0.22,
+                    yaw: fwd.x.atan2(-fwd.z),
+                    pitch: -0.05,
+                    fov_y_rad: self.cam.fov_y_rad,
+                    near: self.cam.near,
+                },
+                Some(comp.entity_id),
+            )
+        } else {
+            (
+                Camera {
+                    pos: self.cam.pos,
+                    yaw: self.cam.yaw + bob_yaw,
+                    pitch: (self.cam.pitch + bob_pitch).clamp(-1.45, 1.45),
+                    fov_y_rad: self.cam.fov_y_rad,
+                    near: self.cam.near,
+                },
+                None,
+            )
         };
 
         // 1.5) Dynamic lighting pass (runs ONCE per frame before BandPool / SBS eyes).
@@ -865,6 +1045,11 @@ impl Engine {
         } else {
             self.shadow_decals.clear();
         }
+        if let Some(eid) = hiding_bot_id
+            && let Some(e) = self.entities.entities.get_mut(eid)
+        {
+            e.visible = false;
+        }
         self.entities.emit_visible_tris(
             &render_cam,
             self.fb.width,
@@ -872,6 +1057,11 @@ impl Engine {
             &mut self.dynamic_tris,
             &mut self.dynamic_spans,
         );
+        if let Some(eid) = hiding_bot_id
+            && let Some(e) = self.entities.entities.get_mut(eid)
+        {
+            e.visible = true;
+        }
         self.dynamic_point_lights.clear();
         self.dynamic_tri_light_masks.clear();
         let use_span_point_lights = self.cfg.vertex_lighting
