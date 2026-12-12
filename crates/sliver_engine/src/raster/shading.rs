@@ -241,8 +241,27 @@ pub(super) fn eval_span_dynamic_lights(
         if ndl <= 0.0 {
             continue;
         }
+        let mut vis = 1.0_f32;
+        if pl.shadow_idx != u8::MAX && dist > 0.15 {
+            // Light-to-point vector in view space is (-dx, -dy, -dz); rotate to world space.
+            let wx = -(pls.right[0] * dx + pls.up[0] * dy + pls.forward[0] * dz);
+            let wy = -(pls.right[1] * dx + pls.up[1] * dy + pls.forward[1] * dz);
+            let wz = -(pls.right[2] * dx + pls.up[2] * dy + pls.forward[2] * dz);
+            let bias = 0.15 + (0.04 + 0.28 * (1.0 - ndl)) * dist;
+            vis = sample_shadow_cube_vis(
+                &pls.shadows[pl.shadow_idx as usize],
+                wx,
+                wy,
+                wz,
+                dist,
+                bias,
+            );
+            if vis <= 0.0 {
+                continue;
+            }
+        }
         let lin = (1.0 - dist * pl.inv_range).max(0.0);
-        let s = (lin * lin) * ndl;
+        let s = (lin * lin) * ndl * vis;
         rr += pl.color_int[0] * s;
         rg += pl.color_int[1] * s;
         rb += pl.color_int[2] * s;
@@ -256,4 +275,64 @@ pub(super) fn eval_span_dynamic_lights(
         soft_compress_256(rg),
         soft_compress_256(rb),
     )
+}
+
+/// Bilinear 2x2 PCF lookup into the omnidirectional shadow cubemap, returning `0.0..=1.0`.
+#[inline(always)]
+fn sample_shadow_cube_vis(
+    cube: &[f32; SHADOW_CUBE_TEXELS],
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    dist: f32,
+    bias: f32,
+) -> f32 {
+    let ax = wx.abs();
+    let ay = wy.abs();
+    let az = wz.abs();
+    let (face, u, v) = if ax >= ay && ax >= az {
+        let inv = 1.0 / ax.max(1e-6);
+        if wx >= 0.0 {
+            (0usize, -wz * inv, -wy * inv)
+        } else {
+            (1usize, wz * inv, -wy * inv)
+        }
+    } else if ay >= az {
+        let inv = 1.0 / ay.max(1e-6);
+        if wy >= 0.0 {
+            (2usize, wx * inv, wz * inv)
+        } else {
+            (3usize, wx * inv, -wz * inv)
+        }
+    } else {
+        let inv = 1.0 / az.max(1e-6);
+        if wz >= 0.0 {
+            (4usize, wx * inv, -wy * inv)
+        } else {
+            (5usize, -wx * inv, -wy * inv)
+        }
+    };
+
+    let max_i = (SHADOW_CUBE_RES - 1) as f32;
+    let fx = ((u * 0.5 + 0.5) * SHADOW_CUBE_RES as f32 - 0.5).clamp(0.0, max_i);
+    let fy = ((v * 0.5 + 0.5) * SHADOW_CUBE_RES as f32 - 0.5).clamp(0.0, max_i);
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = (x0 + 1).min(SHADOW_CUBE_RES - 1);
+    let y1 = (y0 + 1).min(SHADOW_CUBE_RES - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let base = face * (SHADOW_CUBE_RES * SHADOW_CUBE_RES);
+    let r0 = base + y0 * SHADOW_CUBE_RES;
+    let r1 = base + y1 * SHADOW_CUBE_RES;
+    let thresh = dist - bias;
+    let v00 = ((cube[r0 + x0] - thresh) * 2.5 + 0.5).clamp(0.0, 1.0);
+    let v10 = ((cube[r0 + x1] - thresh) * 2.5 + 0.5).clamp(0.0, 1.0);
+    let v01 = ((cube[r1 + x0] - thresh) * 2.5 + 0.5).clamp(0.0, 1.0);
+    let v11 = ((cube[r1 + x1] - thresh) * 2.5 + 0.5).clamp(0.0, 1.0);
+
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    top + (bot - top) * ty
 }

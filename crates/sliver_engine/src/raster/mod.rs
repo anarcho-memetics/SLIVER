@@ -116,6 +116,9 @@ pub const MAX_RASTER_POINT_LIGHTS: usize = 32;
 
 /// Maximum transient analytic lights (projectiles, muzzle/impact flashes) applied to the world pass.
 pub const MAX_WORLD_LIGHTS: usize = 8;
+/// Resolution per face of the per-light omnidirectional shadow cubemap (`16x16x6 = 1536` texels).
+pub const SHADOW_CUBE_RES: usize = 16;
+pub const SHADOW_CUBE_TEXELS: usize = SHADOW_CUBE_RES * SHADOW_CUBE_RES * 6;
 
 /// View-space analytical spotlight configuration evaluated per 16 px span on lightmapped geometry.
 #[derive(Clone, Copy, Debug)]
@@ -144,11 +147,17 @@ struct PointLightView {
     color_int: [f32; 3],
     range_sq: f32,
     inv_range: f32,
+    /// Index into `PointLightsCtx::shadows`, or `u8::MAX` when unshadowed.
+    shadow_idx: u8,
 }
 
 #[derive(Clone, Copy)]
 struct PointLightsCtx<'a> {
     lights: &'a [PointLightView],
+    shadows: &'a [[f32; SHADOW_CUBE_TEXELS]],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
     inv_focal: f32,
     cx: f32,
     cy: f32,
@@ -407,9 +416,11 @@ pub struct Framebuffer {
     clean_clear: Option<u32>,
     flashlight: Option<FlashlightSpec>,
     point_lights_view: Vec<PointLightView>,
-    /// Transient analytic lights applied to lightmapped world triangles (no shadows, per 16 px span).
+    /// Transient analytic lights applied to lightmapped world triangles (per 16 px span).
     world_lights: [PointLightSpec; MAX_WORLD_LIGHTS],
     world_lights_len: usize,
+    world_light_shadows: Vec<[f32; SHADOW_CUBE_TEXELS]>,
+    world_light_shadow_mask: u8,
     time_sec: f32,
     num_threads: usize,
     pool: Option<rayon::ThreadPool>,
@@ -507,6 +518,8 @@ impl Framebuffer {
                 intensity: 0.0,
             }; MAX_WORLD_LIGHTS],
             world_lights_len: 0,
+            world_light_shadows: vec![[f32::INFINITY; SHADOW_CUBE_TEXELS]; MAX_WORLD_LIGHTS],
+            world_light_shadow_mask: 0,
             time_sec: 0.0,
             num_threads,
             pool,
@@ -575,12 +588,24 @@ impl Framebuffer {
         self.flashlight = fl;
     }
 
-    /// Sets transient analytic lights (projectiles, flashes) for the lightmapped world pass.
-    /// They are evaluated per 16 px span only on triangles within range; no shadows.
-    pub fn set_world_lights(&mut self, lights: &[PointLightSpec]) {
+    /// Sets transient analytic lights (projectiles, flashes) and optional `8x8x6` shadow cubemaps
+    /// for the lightmapped world pass.
+    pub fn set_world_lights(
+        &mut self,
+        lights: &[PointLightSpec],
+        shadows: &[Option<[f32; SHADOW_CUBE_TEXELS]>],
+    ) {
         let n = lights.len().min(MAX_WORLD_LIGHTS);
         self.world_lights[..n].copy_from_slice(&lights[..n]);
         self.world_lights_len = n;
+        let mut mask = 0u8;
+        for i in 0..n {
+            if let Some(Some(cube)) = shadows.get(i) {
+                self.world_light_shadows[i] = *cube;
+                mask |= 1u8 << i;
+            }
+        }
+        self.world_light_shadow_mask = mask;
     }
 }
 

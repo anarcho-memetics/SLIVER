@@ -1,5 +1,6 @@
 use crate::raster::{
-    BvhTriCache, Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+    BvhTriCache, Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig,
+    SHADOW_CUBE_TEXELS, ShadowDecal,
 };
 use crate::scene::{Skybox3D, Texture, Tri};
 use sliver_baker::lightmap::LightmapAtlas;
@@ -67,6 +68,7 @@ pub struct StereoScene<'a> {
     pub extra_tri_light_masks: Option<&'a [u32]>,
     /// Transient analytic lights (projectiles, flashes) for the lightmapped world pass.
     pub world_lights: &'a [PointLightSpec],
+    pub world_light_shadows: &'a [Option<[f32; SHADOW_CUBE_TEXELS]>],
     pub shadow_decals: &'a [ShadowDecal],
     pub textures: &'a [Texture],
     pub skybox: Option<&'a Skybox3D>,
@@ -176,7 +178,8 @@ impl StereoRenderer {
             eye_fb.set_flashlight(scene.flashlight);
         }
 
-        left_fb.set_world_lights(scene.world_lights);
+        left_fb.set_world_lights(scene.world_lights, scene.world_light_shadows);
+        right_fb.set_world_lights(scene.world_lights, scene.world_light_shadows);
         let mut total_drawn = left_fb.draw_world_stereo(
             right_fb,
             scene.world_tris,

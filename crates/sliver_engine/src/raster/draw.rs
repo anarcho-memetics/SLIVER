@@ -116,9 +116,21 @@ impl Framebuffer {
             point_lights
         };
         if !point_lights.is_empty() && cfg.vertex_lighting && !cfg.debug_slivers {
-            for pl in point_lights.iter().take(MAX_RASTER_POINT_LIGHTS) {
+            for (i, pl) in point_lights
+                .iter()
+                .take(MAX_RASTER_POINT_LIGHTS)
+                .enumerate()
+            {
                 let pv = cam.world_to_view(pl.pos, right, up, forward);
                 let inv_range = if pl.range > 1e-4 { 1.0 / pl.range } else { 0.0 };
+                let shadow_idx = if world_pass
+                    && i < MAX_WORLD_LIGHTS
+                    && (self.world_light_shadow_mask & (1u8 << i)) != 0
+                {
+                    i as u8
+                } else {
+                    u8::MAX
+                };
                 self.point_lights_view.push(PointLightView {
                     pos: [pv.x, pv.y, pv.z],
                     color_int: [
@@ -128,6 +140,7 @@ impl Framebuffer {
                     ],
                     range_sq: pl.range * pl.range,
                     inv_range,
+                    shadow_idx,
                 });
             }
         }
@@ -657,9 +670,19 @@ impl Framebuffer {
         right_fb.point_lights_view.clear();
         let world_lights = self.world_lights;
         let world_lights = &world_lights[..self.world_lights_len];
+        let shadow_mask = self.world_light_shadow_mask;
         if !world_lights.is_empty() && cfg.vertex_lighting && !cfg.debug_slivers {
-            for pl in world_lights.iter().take(MAX_RASTER_POINT_LIGHTS) {
+            for (i, pl) in world_lights
+                .iter()
+                .take(MAX_RASTER_POINT_LIGHTS)
+                .enumerate()
+            {
                 let inv_range = if pl.range > 1e-4 { 1.0 / pl.range } else { 0.0 };
+                let shadow_idx = if i < MAX_WORLD_LIGHTS && (shadow_mask & (1u8 << i)) != 0 {
+                    i as u8
+                } else {
+                    u8::MAX
+                };
                 for (fb, eye_cam) in [(&mut *self, &cam_l), (&mut *right_fb, &cam_r)] {
                     let pv = eye_cam.world_to_view(pl.pos, right, up, forward);
                     fb.point_lights_view.push(PointLightView {
@@ -671,6 +694,7 @@ impl Framebuffer {
                         ],
                         range_sq: pl.range * pl.range,
                         inv_range,
+                        shadow_idx,
                     });
                 }
             }
@@ -1265,6 +1289,7 @@ impl Framebuffer {
         );
         let t3 = Instant::now();
 
+        let (cam_right, cam_up, cam_fwd) = cam.basis();
         let width = self.width;
         let strip_px = STRIP_ROWS * width;
         let p2_stats = P2Stats::default();
@@ -1289,6 +1314,10 @@ impl Framebuffer {
                 flashlight,
                 point_lights: PointLightsCtx {
                     lights: &self.point_lights_view,
+                    shadows: &self.world_light_shadows,
+                    right: [cam_right.x, cam_right.y, cam_right.z],
+                    up: [cam_up.x, cam_up.y, cam_up.z],
+                    forward: [cam_fwd.x, cam_fwd.y, cam_fwd.z],
                     inv_focal: pctx.inv_focal,
                     cx: pctx.cx,
                     cy: pctx.cy,

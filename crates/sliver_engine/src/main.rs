@@ -14,8 +14,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const W: usize = 2732;
-const H: usize = 1536;
+const W: usize = 1366;
+const H: usize = 768;
 const MOUSE_SENS: f32 = 0.0035;
 
 struct DisplayState {

@@ -5,7 +5,7 @@
 //! inside the light's range, so moving lights cost nothing when they are far from the view and a
 //! small, bounded amount when they are near. There are no shadows by design.
 
-use crate::raster::{MAX_WORLD_LIGHTS, PointLightSpec};
+use crate::raster::{MAX_WORLD_LIGHTS, PointLightSpec, SHADOW_CUBE_RES, SHADOW_CUBE_TEXELS};
 use crate::scene::{MaterialFlags, Tri};
 use sliver_math::Vec3;
 
@@ -129,6 +129,9 @@ struct Shot {
     pos: Vec3,
     vel: Vec3,
     age: f32,
+    shadow: [f32; SHADOW_CUBE_TEXELS],
+    shadow_pos: Vec3,
+    shadow_baked: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +142,8 @@ struct Flash {
     intensity: f32,
     age: f32,
     dur: f32,
+    shadow: [f32; SHADOW_CUBE_TEXELS],
+    shadow_baked: bool,
 }
 
 /// Owns every projectile and transient flash; no heap allocation after construction.
@@ -146,7 +151,7 @@ pub struct ProjectileSystem {
     shots: Vec<Shot>,
     flashes: Vec<Flash>,
     cooldown: f32,
-    scratch: Vec<(f32, PointLightSpec)>,
+    scratch: Vec<(f32, PointLightSpec, Option<[f32; SHADOW_CUBE_TEXELS]>)>,
 }
 
 impl Default for ProjectileSystem {
@@ -208,6 +213,9 @@ impl ProjectileSystem {
             pos: origin,
             vel: dir * spec.speed,
             age: 0.0,
+            shadow: [spec.light_range; SHADOW_CUBE_TEXELS],
+            shadow_pos: origin,
+            shadow_baked: false,
         });
         self.push_flash(Flash {
             pos: origin + dir * 0.3,
@@ -216,6 +224,8 @@ impl ProjectileSystem {
             intensity: spec.light_intensity * 1.3,
             age: 0.0,
             dur: MUZZLE_FLASH_DUR,
+            shadow: [spec.light_range; SHADOW_CUBE_TEXELS],
+            shadow_baked: false,
         });
         true
     }
@@ -259,20 +269,42 @@ impl ProjectileSystem {
                     intensity: spec.flash_intensity,
                     age: 0.0,
                     dur: spec.flash_dur,
+                    shadow: [spec.flash_range; SHADOW_CUBE_TEXELS],
+                    shadow_baked: false,
                 });
             }
             if remove {
                 self.shots.swap_remove(i);
             } else {
+                let moved = s.pos - s.shadow_pos;
+                if !s.shadow_baked || moved.dot(moved) >= 0.25 {
+                    s.shadow = bake_shadow_cube(s.pos, spec.light_range, &mut cast);
+                    s.shadow_pos = s.pos;
+                    s.shadow_baked = true;
+                }
                 self.shots[i] = s;
                 i += 1;
             }
         }
+
+        for f in &mut self.flashes {
+            if !f.shadow_baked {
+                f.shadow = bake_shadow_cube(f.pos, f.range, &mut cast);
+                f.shadow_baked = true;
+            }
+        }
     }
 
-    /// Writes the lights for this frame (at most `MAX_WORLD_LIGHTS`, nearest to `cam_pos` first).
-    pub fn collect_lights(&mut self, cam_pos: Vec3, out: &mut Vec<PointLightSpec>) {
+    /// Writes the lights and their optional `8x8x6` shadow cubemaps for this frame
+    /// (at most `MAX_WORLD_LIGHTS`, nearest to `cam_pos` first).
+    pub fn collect_lights(
+        &mut self,
+        cam_pos: Vec3,
+        out: &mut Vec<PointLightSpec>,
+        shadows_out: &mut Vec<Option<[f32; SHADOW_CUBE_TEXELS]>>,
+    ) {
         out.clear();
+        shadows_out.clear();
         self.scratch.clear();
         for s in &self.shots {
             let spec = s.kind.spec();
@@ -291,6 +323,7 @@ impl ProjectileSystem {
                     range: spec.light_range,
                     intensity: spec.light_intensity * flicker,
                 },
+                s.shadow_baked.then_some(s.shadow),
             ));
         }
         for f in &self.flashes {
@@ -304,13 +337,17 @@ impl ProjectileSystem {
                     range: f.range,
                     intensity: f.intensity * k * k,
                 },
+                f.shadow_baked.then_some(f.shadow),
             ));
         }
         if self.scratch.len() > MAX_WORLD_LIGHTS {
             self.scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             self.scratch.truncate(MAX_WORLD_LIGHTS);
         }
-        out.extend(self.scratch.iter().map(|&(_, l)| l));
+        for &(_, l, sh) in &self.scratch {
+            out.push(l);
+            shadows_out.push(sh);
+        }
     }
 
     /// Appends the visible bodies (unlit octahedra, plus an additive halo for fire) to `out`.
@@ -346,6 +383,36 @@ impl ProjectileSystem {
             }
         }
     }
+}
+
+fn bake_shadow_cube<F>(pos: Vec3, range: f32, cast: &mut F) -> [f32; SHADOW_CUBE_TEXELS]
+where
+    F: FnMut(Vec3, Vec3, f32) -> Option<(f32, Vec3)>,
+{
+    let mut cube = [range; SHADOW_CUBE_TEXELS];
+    let inv_res = 1.0 / SHADOW_CUBE_RES as f32;
+    for face in 0..6 {
+        let base = face * (SHADOW_CUBE_RES * SHADOW_CUBE_RES);
+        for iy in 0..SHADOW_CUBE_RES {
+            let v = (iy as f32 + 0.5) * inv_res * 2.0 - 1.0;
+            for ix in 0..SHADOW_CUBE_RES {
+                let u = (ix as f32 + 0.5) * inv_res * 2.0 - 1.0;
+                let raw = match face {
+                    0 => Vec3::new(1.0, -v, -u),
+                    1 => Vec3::new(-1.0, -v, u),
+                    2 => Vec3::new(u, 1.0, v),
+                    3 => Vec3::new(u, -1.0, -v),
+                    4 => Vec3::new(u, -v, 1.0),
+                    _ => Vec3::new(-u, -v, -1.0),
+                };
+                let dir = raw.normalize();
+                if let Some((t, _)) = cast(pos, dir, range) {
+                    cube[base + iy * SHADOW_CUBE_RES + ix] = t;
+                }
+            }
+        }
+    }
+    cube
 }
 
 /// Pushes an octahedron whose long axis follows `fwd` (`pos` is its center).
@@ -439,13 +506,14 @@ mod tests {
         sys.update(0.1, wall);
         assert_eq!(sys.shot_count(), 0);
         let mut lights = Vec::new();
-        sys.collect_lights(Vec3::ZERO, &mut lights);
+        let mut shadows = Vec::new();
+        sys.collect_lights(Vec3::ZERO, &mut lights, &mut shadows);
         let first = lights.iter().map(|l| l.intensity).fold(0.0, f32::max);
         assert!(first > 0.0);
         // The impact flash sits in front of the wall, not behind it.
         assert!(lights.iter().any(|l| l.pos.z > -1.0 && l.range > 10.0));
         sys.update(0.3, no_hit);
-        sys.collect_lights(Vec3::ZERO, &mut lights);
+        sys.collect_lights(Vec3::ZERO, &mut lights, &mut shadows);
         let later = lights.iter().map(|l| l.intensity).fold(0.0, f32::max);
         assert!(later < first);
         sys.update(1.0, no_hit);
@@ -464,7 +532,8 @@ mod tests {
             );
         }
         let mut lights = Vec::new();
-        sys.collect_lights(Vec3::ZERO, &mut lights);
+        let mut shadows = Vec::new();
+        sys.collect_lights(Vec3::ZERO, &mut lights, &mut shadows);
         assert_eq!(lights.len(), MAX_WORLD_LIGHTS);
         let far = lights.iter().map(|l| l.pos.x).fold(0.0, f32::max);
         assert!(far <= 8.0, "kept a far light: {far}");

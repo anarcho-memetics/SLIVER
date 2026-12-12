@@ -6,7 +6,7 @@ use crate::perf::{FrameSample, PerfMonitor};
 use crate::projectile::{ProjectileKind, ProjectileSystem};
 use crate::raster::{
     BvhTriCache, Camera, FlashlightSpec, Framebuffer, MAX_RASTER_POINT_LIGHTS, MAX_WORLD_LIGHTS,
-    PointLightSpec, RenderConfig, ShadowDecal,
+    PointLightSpec, RenderConfig, SHADOW_CUBE_TEXELS, ShadowDecal,
 };
 use crate::raycast;
 use crate::scene::{
@@ -180,6 +180,7 @@ pub struct Engine {
     weapon: ProjectileKind,
     /// Transient projectile/flash lights for this frame (world pass + entity pass).
     projectile_lights: Vec<PointLightSpec>,
+    projectile_light_shadows: Vec<Option<[f32; SHADOW_CUBE_TEXELS]>>,
     shadow_decals: Vec<ShadowDecal>,
     solid_entity_tris: Vec<Tri>,
     solid_entity_spans: Vec<(usize, usize, usize)>,
@@ -295,6 +296,7 @@ impl Engine {
             projectiles: ProjectileSystem::new(),
             weapon: ProjectileKind::Fireball,
             projectile_lights: Vec::with_capacity(MAX_WORLD_LIGHTS),
+            projectile_light_shadows: Vec::with_capacity(MAX_WORLD_LIGHTS),
             shadow_decals: Vec::with_capacity(16),
             solid_entity_tris: Vec::with_capacity(128),
             solid_entity_spans: Vec::with_capacity(16),
@@ -413,6 +415,7 @@ impl Engine {
         populate_default_entities(&mut self.entities, false, self.in_playground);
         lighting.bind_doors(&self.entities);
         self.lighting = Some(lighting);
+        self.projectiles.clear();
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
@@ -615,7 +618,25 @@ impl Engine {
     /// Fires the selected weapon from the camera toward the crosshair (respects its cooldown).
     pub fn fire_weapon(&mut self) -> bool {
         let (right, up, fwd) = self.cam.basis();
-        let origin = self.cam.pos + fwd * 0.5 + right * 0.18 - up * 0.14;
+        let desired_origin = self.cam.pos + fwd * 0.5 + right * 0.18 - up * 0.14;
+        let to_origin = desired_origin - self.cam.pos;
+        let origin_dist = to_origin.len();
+        let origin = if origin_dist > 1e-4 {
+            let o_dir = to_origin * (1.0 / origin_dist);
+            if let Some((_, hit)) = raycast::raycast_bvh(
+                &self.collision_bvh,
+                &self.collision_tris,
+                self.cam.pos,
+                o_dir,
+                origin_dist,
+            ) {
+                self.cam.pos + o_dir * (hit.t - 0.08).max(0.0)
+            } else {
+                desired_origin
+            }
+        } else {
+            self.cam.pos
+        };
         // Aim at what the crosshair hits so shots converge on the center of the screen.
         let target = raycast::raycast_bvh(
             &self.collision_bvh,
@@ -880,9 +901,13 @@ impl Engine {
         // Projectile lights: analytic per-span lights for the world pass, plus the same lights
         // appended to the entity pass (their per-triangle masks get the new bits).
         self.projectile_lights.clear();
+        self.projectile_light_shadows.clear();
         if self.cfg.vertex_lighting {
-            self.projectiles
-                .collect_lights(render_cam.pos, &mut self.projectile_lights);
+            self.projectiles.collect_lights(
+                render_cam.pos,
+                &mut self.projectile_lights,
+                &mut self.projectile_light_shadows,
+            );
         }
         let base = self.dynamic_point_lights.len();
         let n_ent = self
@@ -941,6 +966,7 @@ impl Engine {
                     extra_tri_light_masks: (!self.dynamic_point_lights.is_empty())
                         .then_some(self.dynamic_tri_light_masks.as_slice()),
                     world_lights: &self.projectile_lights,
+                    world_light_shadows: &self.projectile_light_shadows,
                     shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     skybox: self.skybox.as_ref(),
@@ -982,7 +1008,8 @@ impl Engine {
                 self.fb.capture_skybox_and_clear_depth();
             }
             self.fb.set_flashlight(flashlight);
-            self.fb.set_world_lights(&self.projectile_lights);
+            self.fb
+                .set_world_lights(&self.projectile_lights, &self.projectile_light_shadows);
             let mut drawn = self.fb.draw_triangles_bvh_cached(
                 &self.world_tris,
                 &self.world_bvh,
