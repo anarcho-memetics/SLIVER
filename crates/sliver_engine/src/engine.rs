@@ -1,13 +1,12 @@
-use crate::companion::{Companion, spawn_companion_entity};
 use crate::controller::{WalkConfig, Walker};
 use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWorld, Transform};
+use crate::gameplay::{EngineEvent, Gameplay, LightShadow, NoGameplay, WorldView};
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::obj;
 use crate::perf::{FrameSample, PerfMonitor};
-use crate::projectile::{ProjectileKind, ProjectileSystem};
 use crate::raster::{
     BvhTriCache, Camera, FlashlightSpec, Framebuffer, MAX_RASTER_POINT_LIGHTS, MAX_WORLD_LIGHTS,
-    PointLightSpec, RenderConfig, SHADOW_CUBE_TEXELS, ShadowDecal,
+    PointLightSpec, RenderConfig, ShadowDecal,
 };
 use crate::raycast;
 use crate::scene::{
@@ -24,6 +23,23 @@ use std::time::Instant;
 
 const THRESHOLDS: [f32; 4] = [1.0, 5.0, 12.0, 25.0];
 const STEP: f32 = 1.0 / 120.0;
+
+/// Builds a [`WorldView`] from direct field borrows, so it can coexist with a borrow of
+/// `self.gameplay` (a method call would borrow all of `self`).
+macro_rules! world_view {
+    ($s:ident) => {
+        WorldView {
+            collision_bvh: &$s.collision_bvh,
+            collision_tris: &$s.collision_tris,
+            entities: &mut $s.entities,
+            walker: &$s.walker,
+            walk_cfg: &$s.walk_cfg,
+            eye_offset: $s.eye_offset,
+            cam: &$s.cam,
+            graph: $s.lighting.as_ref().map(|l| &l.graph),
+        }
+    };
+}
 pub const DEFAULT_EYE_HEIGHT: f32 = 1.65;
 
 /// Platform-agnostic world data loaded from a Doom WAD, Wavefront OBJ, or built-in test scene.
@@ -177,14 +193,10 @@ pub struct Engine {
     dynamic_spans: Vec<EntityDrawSpan>,
     dynamic_point_lights: Vec<PointLightSpec>,
     dynamic_tri_light_masks: Vec<u32>,
-    projectiles: ProjectileSystem,
-    weapon: ProjectileKind,
-    companion: Option<Companion>,
-    bot_cam: bool,
-    footstep_noise_timer: f32,
-    /// Transient projectile/flash lights for this frame (world pass + entity pass).
-    projectile_lights: Vec<PointLightSpec>,
-    projectile_light_shadows: Vec<Option<[f32; SHADOW_CUBE_TEXELS]>>,
+    gameplay: Box<dyn Gameplay>,
+    /// Transient gameplay lights for this frame (world pass + entity pass).
+    transient_lights: Vec<PointLightSpec>,
+    transient_light_shadows: Vec<LightShadow>,
     shadow_decals: Vec<ShadowDecal>,
     solid_entity_tris: Vec<Tri>,
     solid_entity_spans: Vec<(usize, usize, usize)>,
@@ -297,13 +309,9 @@ impl Engine {
             dynamic_spans: Vec::with_capacity(32),
             dynamic_point_lights: Vec::with_capacity(16),
             dynamic_tri_light_masks: Vec::with_capacity(256),
-            projectiles: ProjectileSystem::new(),
-            weapon: ProjectileKind::Fireball,
-            companion: None,
-            bot_cam: false,
-            footstep_noise_timer: 0.0,
-            projectile_lights: Vec::with_capacity(MAX_WORLD_LIGHTS),
-            projectile_light_shadows: Vec::with_capacity(MAX_WORLD_LIGHTS),
+            gameplay: Box::new(NoGameplay),
+            transient_lights: Vec::with_capacity(MAX_WORLD_LIGHTS),
+            transient_light_shadows: Vec::with_capacity(MAX_WORLD_LIGHTS),
             shadow_decals: Vec::with_capacity(16),
             solid_entity_tris: Vec::with_capacity(128),
             solid_entity_spans: Vec::with_capacity(16),
@@ -422,9 +430,7 @@ impl Engine {
         populate_default_entities(&mut self.entities, false, self.in_playground);
         lighting.bind_doors(&self.entities);
         self.lighting = Some(lighting);
-        self.projectiles.clear();
-        self.companion = None;
-        self.bot_cam = false;
+        self.gameplay.reset();
         self.riding_entity = None;
         self.sim_elapsed = 0.0;
         self.sliver_count = tag_slivers(&mut self.world_tris, THRESHOLDS[self.thresh_idx]);
@@ -623,136 +629,30 @@ impl Engine {
         self.perf.hud_enabled
     }
 
+    /// Installs the gameplay layer (see `crate::game::Game`). The engine runs fine without one.
+    pub fn set_gameplay(&mut self, gameplay: Box<dyn Gameplay>) {
+        self.gameplay = gameplay;
+    }
+
+    /// Runs `f` on the installed gameplay if it is a `G`, together with a view of the world.
+    pub fn with_gameplay<G: Gameplay, R>(
+        &mut self,
+        f: impl FnOnce(&mut G, &mut WorldView<'_>) -> R,
+    ) -> Option<R> {
+        let g = self.gameplay.as_any_mut().downcast_mut::<G>()?;
+        let mut w = world_view!(self);
+        Some(f(g, &mut w))
+    }
+
     /// Triggers the closest interactive `Door` entity within reach of the camera.
-    /// Fires the selected weapon from the camera toward the crosshair (respects its cooldown).
-    pub fn fire_weapon(&mut self) -> bool {
-        let (right, up, fwd) = self.cam.basis();
-        let desired_origin = self.cam.pos + fwd * 0.5 + right * 0.18 - up * 0.14;
-        let to_origin = desired_origin - self.cam.pos;
-        let origin_dist = to_origin.len();
-        let origin = if origin_dist > 1e-4 {
-            let o_dir = to_origin * (1.0 / origin_dist);
-            if let Some((_, hit)) = raycast::raycast_bvh(
-                &self.collision_bvh,
-                &self.collision_tris,
-                self.cam.pos,
-                o_dir,
-                origin_dist,
-            ) {
-                self.cam.pos + o_dir * (hit.t - 0.08).max(0.0)
-            } else {
-                desired_origin
-            }
-        } else {
-            self.cam.pos
-        };
-        // Aim at what the crosshair hits so shots converge on the center of the screen.
-        let target = raycast::raycast_bvh(
-            &self.collision_bvh,
-            &self.collision_tris,
-            self.cam.pos,
-            fwd,
-            200.0,
-        )
-        .map_or(self.cam.pos + fwd * 60.0, |(_, hit)| {
-            self.cam.pos + fwd * hit.t
-        });
-        let to_target = target - origin;
-        let dir = if to_target.len() > 0.6 {
-            to_target.normalize()
-        } else {
-            fwd
-        };
-        let fired = self.projectiles.try_fire(self.weapon, origin, dir);
-        if fired && let Some(comp) = self.companion.as_mut() {
-            comp.hear_noise(
-                self.cam.pos,
-                20.0,
-                &self.collision_bvh,
-                &self.collision_tris,
-            );
-            comp.observe_player_fire(self.weapon, target);
-        }
-        fired
-    }
-
-    /// Cycles `BULLET -> FIREBALL -> MISSILE` and returns the new weapon name.
-    pub fn cycle_weapon(&mut self) -> &'static str {
-        self.weapon = self.weapon.next();
-        self.weapon.name()
-    }
-
     pub fn trigger_nearby_door(&mut self) -> bool {
         let ok = self.entities.trigger_nearest_door(self.cam.pos, 4.0);
-        if ok && let Some(comp) = self.companion.as_mut() {
-            comp.hear_noise(
-                self.cam.pos,
-                15.0,
-                &self.collision_bvh,
-                &self.collision_tris,
-            );
+        if ok {
+            let mut w = world_view!(self);
+            self.gameplay
+                .on_event(&mut w, &EngineEvent::DoorUsed { pos: self.cam.pos });
         }
         ok
-    }
-
-    /// Spawns (in front of the player) or hides the AI companion.
-    pub fn toggle_companion(&mut self) -> &'static str {
-        let (_, _, fwd) = self.cam.basis();
-        let flat_fwd = Vec3::new(fwd.x, 0.0, fwd.z);
-        let dir = if flat_fwd.len() > 1e-4 {
-            flat_fwd.normalize()
-        } else {
-            Vec3::new(0.0, 0.0, -1.0)
-        };
-        let want_dist = 2.6;
-        let dist = raycast::raycast_bvh(
-            &self.collision_bvh,
-            &self.collision_tris,
-            self.walker.pos,
-            dir,
-            want_dist,
-        )
-        .map_or(want_dist, |(_, hit)| {
-            (hit.t - self.walk_cfg.radius - 0.15).max(0.8)
-        });
-        let spawn_pos = self.walker.pos + dir * dist;
-
-        if let Some(comp) = self.companion.as_mut() {
-            if comp.active {
-                comp.active = false;
-                self.bot_cam = false;
-                if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
-                    e.visible = false;
-                }
-                return "OFF";
-            }
-            comp.reset_at(spawn_pos, self.walker.pos);
-            if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
-                e.visible = true;
-                e.transform = comp.transform();
-            }
-            return "ON";
-        }
-
-        let eid = spawn_companion_entity(&mut self.entities, spawn_pos);
-        let eye_h = self.eye_offset.y + self.walk_cfg.radius;
-        let mut comp = Companion::new(eid, self.walk_cfg, eye_h, spawn_pos);
-        comp.reset_at(spawn_pos, self.walker.pos);
-        if let Some(e) = self.entities.entities.get_mut(eid) {
-            e.transform = comp.transform();
-        }
-        self.companion = Some(comp);
-        "ON"
-    }
-
-    /// Switches the render camera between the player and the AI companion's eyes.
-    pub fn toggle_bot_cam(&mut self) -> &'static str {
-        if self.companion.as_ref().is_some_and(|c| c.active) {
-            self.bot_cam = !self.bot_cam;
-        } else {
-            self.bot_cam = false;
-        }
-        if self.bot_cam { "BOT" } else { "PLAYER" }
     }
 
     /// Advances physics and renders one frame (mono or SBS) into `self.framebuffer()`.
@@ -888,93 +788,16 @@ impl Engine {
                 },
             );
 
-            if let Some(comp) = self.companion.as_mut()
-                && comp.active
             {
-                if self.walker.just_jumped {
-                    comp.observe_player_jump();
-                }
-                if self.walker.last_landing_speed > 1.5 {
-                    let r = (self.walker.last_landing_speed * 2.5).clamp(4.0, 12.0);
-                    comp.hear_noise(
-                        self.walker.pos,
-                        r,
-                        &self.collision_bvh,
-                        &self.collision_tris,
-                    );
-                }
-                if self.walker.grounded && speed > 1.2 {
-                    self.footstep_noise_timer -= STEP;
-                    if self.footstep_noise_timer <= 0.0 {
-                        let (interval, radius) = if self.walker.sprinting {
-                            (0.28, 11.0)
-                        } else {
-                            (0.45, 4.0)
-                        };
-                        self.footstep_noise_timer = interval;
-                        comp.hear_noise(
-                            self.walker.pos,
-                            radius,
-                            &self.collision_bvh,
-                            &self.collision_tris,
-                        );
-                    }
-                } else {
-                    self.footstep_noise_timer = 0.0;
-                }
-                let graph = self.lighting.as_ref().map(|l| &l.graph);
-                comp.tick(
-                    STEP,
-                    self.walker.pos,
-                    self.walker.pos + self.eye_offset,
-                    self.walker.sprinting,
-                    &self.collision_bvh,
-                    &self.collision_tris,
-                    &self.entities,
-                    graph,
-                );
-                if comp.take_door_request() {
-                    self.entities.trigger_nearest_door(comp.walker.pos, 2.8);
-                }
-            }
-        }
-        if let Some(comp) = self.companion.as_mut()
-            && comp.active
-        {
-            if let Some(e) = self.entities.entities.get_mut(comp.entity_id) {
-                e.transform = comp.transform();
-            }
-            if let Some((kind, origin, dir)) = comp.take_ready_fire() {
-                self.projectiles.spawn_shot(kind, origin, dir);
+                let mut w = world_view!(self);
+                self.gameplay.fixed_tick(&mut w, STEP);
             }
         }
         let phys_ms = t_phys.elapsed().as_secs_f32() * 1000.0;
 
-        // Projectiles use the frame delta (scaled by slow-mo) and a swept ray per frame.
         {
-            let bvh = &self.collision_bvh;
-            let tris = &self.collision_tris;
-            self.projectiles.update(sim_dt, |origin, dir, max_dist| {
-                raycast::raycast_bvh(bvh, tris, origin, dir, max_dist).map(|(idx, hit)| {
-                    let mut n = tris[idx].normal();
-                    if n.dot(dir) > 0.0 {
-                        n = -n;
-                    }
-                    (hit.t, n)
-                })
-            });
-        }
-
-        // Feed in-flight projectiles and recent impacts to the AI companion.
-        if let Some(comp) = self.companion.as_mut()
-            && comp.active
-        {
-            for (pos, vel) in self.projectiles.active_shots() {
-                comp.observe_projectile(pos, vel, &self.collision_bvh, &self.collision_tris);
-            }
-            for (impact_pos, dir) in self.projectiles.drain_impacts() {
-                comp.observe_impact(impact_pos, dir, &self.collision_bvh, &self.collision_tris);
-            }
+            let mut w = world_view!(self);
+            self.gameplay.after_physics(&mut w, sim_dt);
         }
 
         // Interpolate between the last two physics ticks to avoid 1-vs-2 tick stutter at 60 FPS.
@@ -989,23 +812,12 @@ impl Engine {
         let (curr_yaw, curr_pitch) = self.bob.angles();
         let bob_yaw = prev_yaw + (curr_yaw - prev_yaw) * alpha;
         let bob_pitch = prev_pitch + (curr_pitch - prev_pitch) * alpha;
-        let (render_cam, hiding_bot_id) = if self.bot_cam
-            && let Some(comp) = self.companion.as_ref()
-            && comp.active
+        let (render_cam, hiding_bot_id) = match self
+            .gameplay
+            .camera_override(self.cam.fov_y_rad, self.cam.near)
         {
-            let fwd = comp.forward_dir();
-            (
-                Camera {
-                    pos: comp.eye_pos() + fwd * 0.22,
-                    yaw: fwd.x.atan2(-fwd.z),
-                    pitch: -0.05,
-                    fov_y_rad: self.cam.fov_y_rad,
-                    near: self.cam.near,
-                },
-                Some(comp.entity_id),
-            )
-        } else {
-            (
+            Some(o) => (o.camera, o.hide_entity),
+            None => (
                 Camera {
                     pos: self.cam.pos,
                     yaw: self.cam.yaw + bob_yaw,
@@ -1014,7 +826,7 @@ impl Engine {
                     near: self.cam.near,
                 },
                 None,
-            )
+            ),
         };
 
         // 1.5) Dynamic lighting pass (runs ONCE per frame before BandPool / SBS eyes).
@@ -1088,31 +900,31 @@ impl Engine {
                 );
             }
         }
-        // Projectile lights: analytic per-span lights for the world pass, plus the same lights
+        // Gameplay lights: analytic per-span lights for the world pass, plus the same lights
         // appended to the entity pass (their per-triangle masks get the new bits).
-        self.projectile_lights.clear();
-        self.projectile_light_shadows.clear();
+        self.transient_lights.clear();
+        self.transient_light_shadows.clear();
         if self.cfg.vertex_lighting {
-            self.projectiles.collect_lights(
+            self.gameplay.collect_lights(
                 render_cam.pos,
-                &mut self.projectile_lights,
-                &mut self.projectile_light_shadows,
+                &mut self.transient_lights,
+                &mut self.transient_light_shadows,
             );
         }
         let base = self.dynamic_point_lights.len();
         let n_ent = self
-            .projectile_lights
+            .transient_lights
             .len()
             .min(MAX_RASTER_POINT_LIGHTS.saturating_sub(base));
         if n_ent > 0 {
             self.dynamic_point_lights
-                .extend_from_slice(&self.projectile_lights[..n_ent]);
+                .extend_from_slice(&self.transient_lights[..n_ent]);
             let bits = ((1u32 << n_ent) - 1) << base;
             for m in &mut self.dynamic_tri_light_masks {
                 *m |= bits;
             }
         }
-        self.projectiles.emit_body_tris(&mut self.dynamic_tris);
+        self.gameplay.emit_tris(&mut self.dynamic_tris);
         let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
 
         let extra_tris: &[Tri] = &self.dynamic_tris;
@@ -1155,8 +967,8 @@ impl Engine {
                     extra_point_lights: &self.dynamic_point_lights,
                     extra_tri_light_masks: (!self.dynamic_point_lights.is_empty())
                         .then_some(self.dynamic_tri_light_masks.as_slice()),
-                    world_lights: &self.projectile_lights,
-                    world_light_shadows: &self.projectile_light_shadows,
+                    world_lights: &self.transient_lights,
+                    world_light_shadows: &self.transient_light_shadows,
                     shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     skybox: self.skybox.as_ref(),
@@ -1199,7 +1011,7 @@ impl Engine {
             }
             self.fb.set_flashlight(flashlight);
             self.fb
-                .set_world_lights(&self.projectile_lights, &self.projectile_light_shadows);
+                .set_world_lights(&self.transient_lights, &self.transient_light_shadows);
             let mut drawn = self.fb.draw_triangles_bvh_cached(
                 &self.world_tris,
                 &self.world_bvh,

@@ -1,9 +1,9 @@
 //! AI companion: reuses `Walker` physics, line-of-sight vision, noise hearing,
 //! breadcrumb corner-following, and delayed imitation of player actions.
 
+use super::projectile::ProjectileKind;
 use crate::controller::{WalkConfig, Walker};
 use crate::entity::{DynamicMesh, Entity, EntityMotion, EntityWorld, Transform};
-use crate::projectile::ProjectileKind;
 use crate::raycast;
 use crate::scene::{MaterialFlags, Tri};
 use sliver_baker::graph::LightGraph;
@@ -391,7 +391,7 @@ fn is_walkable_edge(graph: &LightGraph, u: u16, v: u16, edge_idx: usize) -> bool
     let ui = usize::from(u);
     let vi = usize::from(v);
     let dy = graph.pos_y[vi] - graph.pos_y[ui];
-    if dy > 1.6 || dy < -2.6 {
+    if !(-2.6..=1.6).contains(&dy) {
         return false;
     }
     let dx = graph.pos_x[vi] - graph.pos_x[ui];

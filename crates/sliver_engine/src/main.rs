@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use sliver_engine::engine::{Engine, InputState, World};
+use sliver_engine::game::Game;
 use std::collections::HashSet;
 use std::env;
 use std::num::NonZeroU32;
@@ -124,13 +125,28 @@ impl App {
                 println!("Flashlight: {}", if on { "ON" } else { "OFF" });
             }
             KeyCode::KeyX => {
-                println!("Weapon: {}", self.engine.cycle_weapon());
+                if let Some(name) = self
+                    .engine
+                    .with_gameplay(|g: &mut Game, _| g.cycle_weapon())
+                {
+                    println!("Weapon: {name}");
+                }
             }
             KeyCode::KeyB => {
-                println!("Companion: {}", self.engine.toggle_companion());
+                if let Some(state) = self
+                    .engine
+                    .with_gameplay(|g: &mut Game, w| g.toggle_companion(w))
+                {
+                    println!("Companion: {state}");
+                }
             }
             KeyCode::Tab => {
-                println!("Camera: {}", self.engine.toggle_bot_cam());
+                if let Some(view) = self
+                    .engine
+                    .with_gameplay(|g: &mut Game, _| g.toggle_bot_cam())
+                {
+                    println!("Camera: {view}");
+                }
             }
             KeyCode::KeyG => {
                 if let Some((count, name)) = self.engine.drop_test_light() {
@@ -232,7 +248,8 @@ impl App {
             - self.keys_down.contains(&KeyCode::KeyA) as i32) as f32;
 
         if self.keys_down.contains(&KeyCode::KeyZ) {
-            self.engine.fire_weapon();
+            self.engine
+                .with_gameplay(|g: &mut Game, w| g.fire_weapon(w));
         }
 
         let jump_pressed = self.pending_jump;
@@ -580,6 +597,7 @@ fn main() {
     };
 
     engine.stereo.enabled = start_sbs;
+    engine.set_gameplay(Box::new(Game::new()));
 
     println!(
         "Controls: WASD move | Shift sprint | Space jump | Mouse drag or Arrows/Q/E look | Z fire | X weapon | B companion | Tab bot cam | R/Enter use door | F1 sliver | F2 thresh | F3 fog | F4 raycast | F5 playground | F6 slow-mo | F7 tex | F8 SBS | F10 warp | [/] IPD | F9 perf | F11 2x | F flashlight | G drop light | C clear lights | P PVS | V fps cap | I GI mode | Esc quit"
