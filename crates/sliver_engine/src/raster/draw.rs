@@ -106,6 +106,15 @@ impl Framebuffer {
             },
         };
         self.point_lights_view.clear();
+        // The world pass (BVH) receives the transient projectile lights; entity passes receive
+        // their own list through `point_lights`.
+        let world_pass = bvh.is_some();
+        let world_lights = self.world_lights;
+        let point_lights: &[PointLightSpec] = if world_pass {
+            &world_lights[..self.world_lights_len]
+        } else {
+            point_lights
+        };
         if !point_lights.is_empty() && cfg.vertex_lighting && !cfg.debug_slivers {
             for pl in point_lights.iter().take(MAX_RASTER_POINT_LIGHTS) {
                 let pv = cam.world_to_view(pl.pos, right, up, forward);
@@ -123,6 +132,15 @@ impl Framebuffer {
             }
         }
         let pl_count = self.point_lights_view.len();
+        let world_light_mask = if world_pass && pl_count > 0 {
+            if pl_count >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << pl_count) - 1
+            }
+        } else {
+            0
+        };
 
         let pctx = ProjCtx {
             width: self.width,
@@ -215,6 +233,7 @@ impl Framebuffer {
             has_lightmap: lm_view.is_some(),
             flashlight_enabled: flashlight.enabled,
             pl_count,
+            world_light_mask,
         };
 
         let cand_count = if active_cache.is_some() {
@@ -636,6 +655,32 @@ impl Framebuffer {
         };
         self.point_lights_view.clear();
         right_fb.point_lights_view.clear();
+        let world_lights = self.world_lights;
+        let world_lights = &world_lights[..self.world_lights_len];
+        if !world_lights.is_empty() && cfg.vertex_lighting && !cfg.debug_slivers {
+            for pl in world_lights.iter().take(MAX_RASTER_POINT_LIGHTS) {
+                let inv_range = if pl.range > 1e-4 { 1.0 / pl.range } else { 0.0 };
+                for (fb, eye_cam) in [(&mut *self, &cam_l), (&mut *right_fb, &cam_r)] {
+                    let pv = eye_cam.world_to_view(pl.pos, right, up, forward);
+                    fb.point_lights_view.push(PointLightView {
+                        pos: [pv.x, pv.y, pv.z],
+                        color_int: [
+                            pl.color[0] * pl.intensity,
+                            pl.color[1] * pl.intensity,
+                            pl.color[2] * pl.intensity,
+                        ],
+                        range_sq: pl.range * pl.range,
+                        inv_range,
+                    });
+                }
+            }
+        }
+        let world_pl_count = self.point_lights_view.len();
+        let world_light_mask = if world_pl_count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << world_pl_count) - 1
+        };
 
         let pctx = ProjCtx {
             width: self.width,
@@ -730,7 +775,7 @@ impl Framebuffer {
             cfg,
             textures,
             pvs_row: pvs_l,
-            point_lights: &[],
+            point_lights: &world_lights[..world_pl_count],
             tri_light_masks: None,
             pctx,
             time_sec: self.time_sec,
@@ -738,7 +783,8 @@ impl Framebuffer {
             active_sky_tex,
             has_lightmap: lm_view.is_some(),
             flashlight_enabled: flashlight.enabled,
-            pl_count: 0,
+            pl_count: world_pl_count,
+            world_light_mask,
         };
 
         let cand_count = if active_cache.is_some() {
@@ -1463,6 +1509,8 @@ pub(super) struct Phase1Ctx<'a> {
     pub(super) has_lightmap: bool,
     pub(super) flashlight_enabled: bool,
     pub(super) pl_count: usize,
+    /// Bits of `point_lights` that also light lightmapped triangles (transient world lights).
+    pub(super) world_light_mask: u32,
 }
 
 struct RangeCursor<'a> {

@@ -98,6 +98,8 @@ Desktop:
 | `R` / `Enter` | Use the nearest door |
 | `F` | Flashlight on/off |
 | `G` | Drop a test point light (up to 16) |
+| `Z` | Fire the selected weapon (hold to repeat; each weapon has its own cooldown) |
+| `X` | Cycle weapon: bullet, fireball, missile |
 | `C` | Clear dynamic lights |
 | `I` | Cycle reactive GI mode: off, pure graph, hybrid |
 | `L` | Gouraud vertex lighting on/off |

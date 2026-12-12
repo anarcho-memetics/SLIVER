@@ -123,6 +123,9 @@ impl App {
                 let on = self.engine.toggle_flashlight();
                 println!("Flashlight: {}", if on { "ON" } else { "OFF" });
             }
+            KeyCode::KeyX => {
+                println!("Weapon: {}", self.engine.cycle_weapon());
+            }
             KeyCode::KeyG => {
                 if let Some((count, name)) = self.engine.drop_test_light() {
                     println!("Dynamic light #{count} ({name})");
@@ -221,6 +224,10 @@ impl App {
             - self.keys_down.contains(&KeyCode::KeyS) as i32) as f32;
         let move_right = (self.keys_down.contains(&KeyCode::KeyD) as i32
             - self.keys_down.contains(&KeyCode::KeyA) as i32) as f32;
+
+        if self.keys_down.contains(&KeyCode::KeyZ) {
+            self.engine.fire_weapon();
+        }
 
         let jump_pressed = self.pending_jump;
         self.pending_jump = false;

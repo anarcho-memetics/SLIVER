@@ -114,6 +114,9 @@ pub struct RenderConfig {
 /// Maximum analytical dynamic point lights evaluated per span on dynamic geometry.
 pub const MAX_RASTER_POINT_LIGHTS: usize = 32;
 
+/// Maximum transient analytic lights (projectiles, muzzle/impact flashes) applied to the world pass.
+pub const MAX_WORLD_LIGHTS: usize = 8;
+
 /// View-space analytical spotlight configuration evaluated per 16 px span on lightmapped geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct FlashlightSpec {
@@ -404,6 +407,9 @@ pub struct Framebuffer {
     clean_clear: Option<u32>,
     flashlight: Option<FlashlightSpec>,
     point_lights_view: Vec<PointLightView>,
+    /// Transient analytic lights applied to lightmapped world triangles (no shadows, per 16 px span).
+    world_lights: [PointLightSpec; MAX_WORLD_LIGHTS],
+    world_lights_len: usize,
     time_sec: f32,
     num_threads: usize,
     pool: Option<rayon::ThreadPool>,
@@ -494,6 +500,13 @@ impl Framebuffer {
             clean_clear: None,
             flashlight: None,
             point_lights_view: Vec::with_capacity(MAX_RASTER_POINT_LIGHTS),
+            world_lights: [PointLightSpec {
+                pos: Vec3::ZERO,
+                color: [0.0; 3],
+                range: 0.0,
+                intensity: 0.0,
+            }; MAX_WORLD_LIGHTS],
+            world_lights_len: 0,
             time_sec: 0.0,
             num_threads,
             pool,
@@ -560,6 +573,14 @@ impl Framebuffer {
     /// Sets the analytical camera-mounted spotlight used on lightmapped spans.
     pub fn set_flashlight(&mut self, fl: Option<FlashlightSpec>) {
         self.flashlight = fl;
+    }
+
+    /// Sets transient analytic lights (projectiles, flashes) for the lightmapped world pass.
+    /// They are evaluated per 16 px span only on triangles within range; no shadows.
+    pub fn set_world_lights(&mut self, lights: &[PointLightSpec]) {
+        let n = lights.len().min(MAX_WORLD_LIGHTS);
+        self.world_lights[..n].copy_from_slice(&lights[..n]);
+        self.world_lights_len = n;
     }
 }
 

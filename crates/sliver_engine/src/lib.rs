@@ -8,6 +8,7 @@ pub mod lighting;
 pub mod motion;
 pub mod obj;
 pub mod perf;
+pub mod projectile;
 pub mod raster;
 pub mod raycast;
 pub mod scene;

@@ -3,8 +3,10 @@ use crate::entity::{DynamicMesh, Entity, EntityDrawSpan, EntityMotion, EntityWor
 use crate::lighting::{DynamicPointLight, SceneLighting, demo_room_lights, playground_lights};
 use crate::obj;
 use crate::perf::{FrameSample, PerfMonitor};
+use crate::projectile::{ProjectileKind, ProjectileSystem};
 use crate::raster::{
-    BvhTriCache, Camera, FlashlightSpec, Framebuffer, PointLightSpec, RenderConfig, ShadowDecal,
+    BvhTriCache, Camera, FlashlightSpec, Framebuffer, MAX_RASTER_POINT_LIGHTS, MAX_WORLD_LIGHTS,
+    PointLightSpec, RenderConfig, ShadowDecal,
 };
 use crate::raycast;
 use crate::scene::{
@@ -174,6 +176,10 @@ pub struct Engine {
     dynamic_spans: Vec<EntityDrawSpan>,
     dynamic_point_lights: Vec<PointLightSpec>,
     dynamic_tri_light_masks: Vec<u32>,
+    projectiles: ProjectileSystem,
+    weapon: ProjectileKind,
+    /// Transient projectile/flash lights for this frame (world pass + entity pass).
+    projectile_lights: Vec<PointLightSpec>,
     shadow_decals: Vec<ShadowDecal>,
     solid_entity_tris: Vec<Tri>,
     solid_entity_spans: Vec<(usize, usize, usize)>,
@@ -286,6 +292,9 @@ impl Engine {
             dynamic_spans: Vec::with_capacity(32),
             dynamic_point_lights: Vec::with_capacity(16),
             dynamic_tri_light_masks: Vec::with_capacity(256),
+            projectiles: ProjectileSystem::new(),
+            weapon: ProjectileKind::Fireball,
+            projectile_lights: Vec::with_capacity(MAX_WORLD_LIGHTS),
             shadow_decals: Vec::with_capacity(16),
             solid_entity_tris: Vec::with_capacity(128),
             solid_entity_spans: Vec::with_capacity(16),
@@ -603,6 +612,36 @@ impl Engine {
     }
 
     /// Triggers the closest interactive `Door` entity within reach of the camera.
+    /// Fires the selected weapon from the camera toward the crosshair (respects its cooldown).
+    pub fn fire_weapon(&mut self) -> bool {
+        let (right, up, fwd) = self.cam.basis();
+        let origin = self.cam.pos + fwd * 0.5 + right * 0.18 - up * 0.14;
+        // Aim at what the crosshair hits so shots converge on the center of the screen.
+        let target = raycast::raycast_bvh(
+            &self.collision_bvh,
+            &self.collision_tris,
+            self.cam.pos,
+            fwd,
+            200.0,
+        )
+        .map_or(self.cam.pos + fwd * 60.0, |(_, hit)| {
+            self.cam.pos + fwd * hit.t
+        });
+        let to_target = target - origin;
+        let dir = if to_target.len() > 0.6 {
+            to_target.normalize()
+        } else {
+            fwd
+        };
+        self.projectiles.try_fire(self.weapon, origin, dir)
+    }
+
+    /// Cycles `BULLET -> FIREBALL -> MISSILE` and returns the new weapon name.
+    pub fn cycle_weapon(&mut self) -> &'static str {
+        self.weapon = self.weapon.next();
+        self.weapon.name()
+    }
+
     pub fn trigger_nearby_door(&mut self) -> bool {
         self.entities.trigger_nearest_door(self.cam.pos, 4.0)
     }
@@ -742,6 +781,21 @@ impl Engine {
         }
         let phys_ms = t_phys.elapsed().as_secs_f32() * 1000.0;
 
+        // Projectiles use the frame delta (scaled by slow-mo) and a swept ray per frame.
+        {
+            let bvh = &self.collision_bvh;
+            let tris = &self.collision_tris;
+            self.projectiles.update(sim_dt, |origin, dir, max_dist| {
+                raycast::raycast_bvh(bvh, tris, origin, dir, max_dist).map(|(idx, hit)| {
+                    let mut n = tris[idx].normal();
+                    if n.dot(dir) > 0.0 {
+                        n = -n;
+                    }
+                    (hit.t, n)
+                })
+            });
+        }
+
         // Interpolate between the last two physics ticks to avoid 1-vs-2 tick stutter at 60 FPS.
         let alpha = (self.step_acc / STEP).clamp(0.0, 1.0);
         let body_pos = self.prev_body_pos + (self.walker.pos - self.prev_body_pos) * alpha;
@@ -823,6 +877,27 @@ impl Engine {
                 );
             }
         }
+        // Projectile lights: analytic per-span lights for the world pass, plus the same lights
+        // appended to the entity pass (their per-triangle masks get the new bits).
+        self.projectile_lights.clear();
+        if self.cfg.vertex_lighting {
+            self.projectiles
+                .collect_lights(render_cam.pos, &mut self.projectile_lights);
+        }
+        let base = self.dynamic_point_lights.len();
+        let n_ent = self
+            .projectile_lights
+            .len()
+            .min(MAX_RASTER_POINT_LIGHTS.saturating_sub(base));
+        if n_ent > 0 {
+            self.dynamic_point_lights
+                .extend_from_slice(&self.projectile_lights[..n_ent]);
+            let bits = ((1u32 << n_ent) - 1) << base;
+            for m in &mut self.dynamic_tri_light_masks {
+                *m |= bits;
+            }
+        }
+        self.projectiles.emit_body_tris(&mut self.dynamic_tris);
         let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
 
         let extra_tris: &[Tri] = &self.dynamic_tris;
@@ -865,6 +940,7 @@ impl Engine {
                     extra_point_lights: &self.dynamic_point_lights,
                     extra_tri_light_masks: (!self.dynamic_point_lights.is_empty())
                         .then_some(self.dynamic_tri_light_masks.as_slice()),
+                    world_lights: &self.projectile_lights,
                     shadow_decals: &self.shadow_decals,
                     textures: &self.world_textures,
                     skybox: self.skybox.as_ref(),
@@ -906,6 +982,7 @@ impl Engine {
                 self.fb.capture_skybox_and_clear_depth();
             }
             self.fb.set_flashlight(flashlight);
+            self.fb.set_world_lights(&self.projectile_lights);
             let mut drawn = self.fb.draw_triangles_bvh_cached(
                 &self.world_tris,
                 &self.world_bvh,

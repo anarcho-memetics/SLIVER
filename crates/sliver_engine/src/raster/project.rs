@@ -21,6 +21,46 @@ pub(super) struct StereoPhase1Scratch {
     pub(super) trans_gouraud_r: Vec<GouraudGrads>,
 }
 
+/// Keeps only the transient world lights (bits of `mask`) that can reach a front-facing triangle:
+/// the light must be in front of the plane, within range of it and within range of its AABB.
+#[inline]
+fn filter_world_light_mask(
+    mask: u32,
+    lights: &[PointLightSpec],
+    n: Vec3,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+) -> u32 {
+    let tmin = Vec3::new(
+        p0.x.min(p1.x).min(p2.x),
+        p0.y.min(p1.y).min(p2.y),
+        p0.z.min(p1.z).min(p2.z),
+    );
+    let tmax = Vec3::new(
+        p0.x.max(p1.x).max(p2.x),
+        p0.y.max(p1.y).max(p2.y),
+        p0.z.max(p1.z).max(p2.z),
+    );
+    let mut m = mask;
+    let mut filtered = 0u32;
+    while m != 0 {
+        let bit = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let Some(pl) = lights.get(bit) else {
+            continue;
+        };
+        let plane_d = n.dot(pl.pos - p0);
+        if plane_d > 0.0
+            && plane_d < pl.range
+            && point_aabb_dist_sq_v(pl.pos, tmin, tmax) < pl.range * pl.range
+        {
+            filtered |= 1u32 << bit;
+        }
+    }
+    filtered
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_cached_tri_into(
     slot: usize,
@@ -136,6 +176,8 @@ pub(super) fn process_cached_tri_into(
             .and_then(|m| m.get(tri_idx).copied())
             .unwrap_or(all_bits);
         raw_mask & all_bits
+    } else if use_lightmap {
+        p1.world_light_mask
     } else {
         0
     };
@@ -439,6 +481,8 @@ pub(super) fn process_tri_into(
             (1u32 << p1.pl_count) - 1
         };
         raw_mask & all_bits
+    } else if use_lightmap {
+        p1.world_light_mask
     } else {
         0
     };
@@ -774,7 +818,19 @@ pub(super) fn process_cached_tri_stereo_into(
         && cold.upward_spec;
     let use_flashlight = (use_lightmap || use_gouraud) && p1.flashlight_enabled;
     let n = cold.normal;
-    let nv = if use_specular || use_flashlight {
+    let pl_mask = if use_lightmap && p1.world_light_mask != 0 {
+        filter_world_light_mask(
+            p1.world_light_mask,
+            p1.point_lights,
+            n,
+            hot.p0,
+            hot.p1,
+            hot.p2,
+        )
+    } else {
+        0
+    };
+    let nv = if use_specular || use_flashlight || pl_mask != 0 {
         [n.dot(p1.right), n.dot(p1.up), n.dot(p1.forward)]
     } else {
         [0.0; 3]
@@ -860,7 +916,7 @@ pub(super) fn process_cached_tri_stereo_into(
         use_lightmap,
         use_specular,
         use_flashlight,
-        pl_mask: 0,
+        pl_mask,
         blend,
         opacity256,
         nv,
@@ -1125,12 +1181,20 @@ pub(super) fn process_tri_stereo_into(
     let use_flashlight = (use_lightmap || use_gouraud) && p1.flashlight_enabled;
     let need_flat_shade =
         tex_id != SKY_TEX && !is_sky_tri && !is_unlit && !use_gouraud && !use_lightmap;
-    let n = if (use_specular || use_flashlight || need_flat_shade) && raw_len2 > 0.0 {
+    let world_mask = if use_lightmap { p1.world_light_mask } else { 0 };
+    let n = if (use_specular || use_flashlight || need_flat_shade || world_mask != 0)
+        && raw_len2 > 0.0
+    {
         raw_n * (1.0 / raw_len2.sqrt())
     } else {
         Vec3::ZERO
     };
-    let nv = if use_specular || use_flashlight {
+    let pl_mask = if world_mask != 0 {
+        filter_world_light_mask(world_mask, p1.point_lights, n, tri.p0, tri.p1, tri.p2)
+    } else {
+        0
+    };
+    let nv = if use_specular || use_flashlight || pl_mask != 0 {
         [n.dot(p1.right), n.dot(p1.up), n.dot(p1.forward)]
     } else {
         [0.0; 3]
@@ -1216,7 +1280,7 @@ pub(super) fn process_tri_stereo_into(
         use_lightmap,
         use_specular,
         use_flashlight,
-        pl_mask: 0,
+        pl_mask,
         blend,
         opacity256,
         nv,
